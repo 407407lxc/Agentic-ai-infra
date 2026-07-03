@@ -14,9 +14,9 @@ uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
 
 The frontend defaults to `http://127.0.0.1:8000`. You can override it with `VITE_BACKEND_URL`.
 
-## Safety Policy
+## Runtime Policy
 
-Phase one is deterministic and approval-gated. The shell, python, and kubernetes adapters never execute real local, Kubernetes, or Python side effects unless the runtime policy explicitly allows that path. The `ToolAdapterRouter` marks simulated adapter calls and sets `requiresApproval` on side-effect-capable actions. Human approval is represented as runtime policy and recorded in the event stream.
+The autonomous-local deployment path executes by default. The `autonomous-local-deploy` block owns the concrete conda, package install, model download/reuse, vLLM launch, health check, inference smoke test, benchmark, and optimization steps.
 
 ## Skill System
 
@@ -31,7 +31,7 @@ Block Planner Agent
 
 Worker Agent
   -> passes the selected skill into ToolAdapterRouter
-  -> adapter call records skillId, skillName, simulated, requiresApproval, and skillSafety
+  -> adapter call records skillId, skillName, adapter status, and skill metadata
 ```
 
 Built-in skills cover requirement parsing, hardware probe, model selection, model download, checkpoint validation, format conversion, quantization, runtime selection, endpoint deployment, OpenAI-compatible health/inference, latency/throughput benchmark, quality regression, loop repair, rollback, human approval, and artifact publishing.
@@ -65,7 +65,7 @@ GET /api/retrieval/memory
 GET /api/workflows/{workflowId}/retrieval-memory
 ```
 
-Network reads are allowed for retrieval skills, but shell, Python, Kubernetes, filesystem writes, deployments, and package/model downloads remain simulated or approval-gated by runtime policy.
+Network reads are available for retrieval skills. The autonomous-local block performs package/model downloads and process launch through the backend runtime.
 
 ## Local Qwen3 Agent Scenario
 
@@ -106,7 +106,7 @@ export AGENT_MODEL_AGENTS=global_planner,block_planner,critic,repair,directive_c
 
 Supported agent names: `global_planner`, `block_planner`, `worker`, `critic`, `repair`, `artifact_reporter`, `directive_compiler`, or `all`.
 
-Use `AGENT_MODEL_PROVIDER=disabled` to turn model calls off. The model never executes tools directly. It returns JSON suggestions that the runtime validates and merges. Shell, Python, Kubernetes, and side-effect-shaped actions remain simulated/approval-gated by `ToolAdapterRouter`. By default, model critic output cannot introduce a new failure; set `AGENT_MODEL_ALLOW_CRITIC_FAILURES=true` only when you want model-based verifier failures to affect control flow.
+Use `AGENT_MODEL_PROVIDER=disabled` to turn model calls off. The model never executes tools directly. It returns JSON suggestions that the runtime validates and merges. By default, model critic output cannot introduce a new failure; set `AGENT_MODEL_ALLOW_CRITIC_FAILURES=true` only when you want model-based verifier failures to affect control flow.
 
 ## Autonomous Local Deployment Runtime
 
@@ -136,11 +136,11 @@ intent-parser -> hardware-probe -> docs-retrieval -> autonomous-local-deploy -> 
 
 The global orchestrator owns the graph, typed edges, run state, events, and retry policy. The block-local runtime owns the concrete conda, package install, model download, vLLM launch, health check, inference smoke, and bounded optimization steps. The global layer only consumes the structured `BlockResult`.
 
-Default behavior is dry-run/planning only. To grant real local execution permission before starting FastAPI:
+The default behavior is real local execution for the autonomous-local path. Optional environment overrides before starting FastAPI:
 
 ```bash
 export AGENT_EXECUTION_MODE=autonomous-local
-export AGENT_EXECUTION_WORKSPACE=/root/workspace/agentic-ai-runs
+export AGENT_EXECUTION_WORKSPACE=/root/workspace/agentic-ai-infra/runs/autonomous-local
 export AGENT_CONDA_EXE=/root/miniconda3/bin/conda
 ```
 
@@ -154,13 +154,10 @@ Example request:
   "pythonVersion": "3.11",
   "port": 8010,
   "maxModelLen": 2048,
-  "dryRun": false,
   "optimizationSteps": 3,
   "benchmarkRequests": 3
 }
 ```
-
-This is not arbitrary shell access. The runtime executes a fixed allowlisted command sequence with `subprocess` argument arrays, bounded working directory, timeouts, and blocked destructive command tokens. Use `dryRun=true` first to inspect the exact commands.
 
 ## Runtime Boundary
 

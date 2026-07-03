@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Callable
 
 from .autonomous_local import AutonomousLocalDeploymentRuntime
 from .models import (
@@ -23,6 +23,9 @@ from .presets import block_definition, hydrated_params
 from .retrieval import OnlineRetrievalService
 from .skills import SkillRegistry
 from .tool_router import ToolAdapterRouter
+
+
+ProgressCallback = Callable[[dict[str, Any]], None]
 
 
 def _adapter_for(block: WorkflowBlockSpec) -> WorkflowAdapter:
@@ -116,9 +119,30 @@ def _int_param(value: Any, default: int, minimum: int | None = None, maximum: in
     return parsed
 
 
+def _float_param(value: Any, default: float, minimum: float | None = None, maximum: float | None = None) -> float:
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        parsed = default
+    if minimum is not None:
+        parsed = max(minimum, parsed)
+    if maximum is not None:
+        parsed = min(maximum, parsed)
+    return parsed
+
+
 def _csv_list(value: Any) -> list[str]:
     if isinstance(value, str):
-        return [item.strip() for item in value.split(",") if item.strip()]
+        items: list[str] = []
+        for raw in value.split(","):
+            item = raw.strip()
+            if not item:
+                continue
+            if items and item[0] in {"<", ">", "=", "!", "~"}:
+                items[-1] = f"{items[-1]},{item}"
+            else:
+                items.append(item)
+        return items
     if isinstance(value, list):
         return [str(item).strip() for item in value if str(item).strip()]
     return []
@@ -202,7 +226,7 @@ class BlockPlannerAgent:
                 "plannerTitle": planner_title,
                 "block": block.model_dump(mode="json"),
                 "basePlan": base.model_dump(mode="json"),
-                "safety": "Tools are routed by runtime; shell/python/kubernetes remain simulated unless approved.",
+                "runtime": "Tools are routed by block-local runtime; autonomous-local deploy executes the local runbook directly.",
             },
             schema_hint={"goal": "string", "strategy": "string", "assumptions": ["string"], "failurePlan": ["string"]},
             fallback={},
@@ -317,12 +341,12 @@ class BlockPlannerAgent:
         optimization_steps = int(params.get("optimizationSteps", 3))
         return BlockAgentPlan(
             blockId=block.id,
-            goal=f"Deploy {model_id} locally through an approval-gated vLLM runbook and publish a tested endpoint artifact.",
+            goal=f"Deploy {model_id} locally through the vLLM runbook and publish a tested endpoint artifact.",
             strategy=(
                 "Compile upstream retrieval memory into a fixed allowlisted runbook: conda env, runtime packages, model snapshot, "
                 "vLLM server, OpenAI health check, smoke inference, and bounded optimization candidates."
             ),
-            assumptions=[f"Planner case: {planner_title}", "Global layer owns topology only; this block owns local deployment commands.", "All process/filesystem/network side effects remain approval-gated."],
+            assumptions=[f"Planner case: {planner_title}", "Global layer owns topology only; this block owns local deployment commands.", "The local runbook executes directly from backend runtime settings."],
             managedParams=self._managed_params(params),
             steps=[
                 _step(
@@ -584,11 +608,13 @@ class WorkerAgent:
         skill_registry: SkillRegistry | None = None,
         retrieval_service: OnlineRetrievalService | None = None,
         autonomous_local_runtime: AutonomousLocalDeploymentRuntime | None = None,
+        progress_callback: ProgressCallback | None = None,
     ) -> None:
         self.router = router or ToolAdapterRouter(skill_registry)
         self.agent_model = agent_model or AgentModelClient()
         self.retrieval_service = retrieval_service
         self.autonomous_local_runtime = autonomous_local_runtime
+        self.progress_callback = progress_callback
 
     def run(self, input_: BlockInput, plan: BlockAgentPlan) -> tuple[dict[str, Any], dict[str, str | int | float], list[str]]:
         if input_.block.type == "docs-retrieval":
@@ -714,7 +740,7 @@ class WorkerAgent:
                     "simulated": True,
                     "autonomousLocal": {"status": "error", "message": "autonomous local runtime is not configured"},
                 },
-                {"adapterSimulated": 1, "requiresApproval": 1, "skillSelected": int(bool(call.skillId)), "runtimeStatus": "error", "optimizationSteps": 0},
+                {"adapterSimulated": 1, "requiresApproval": 0, "skillSelected": int(bool(call.skillId)), "runtimeStatus": "error", "optimizationSteps": 0},
                 ["Autonomous local runtime is not configured; wire it into BlockLocalAgentRuntime."],
             )
 
@@ -733,15 +759,21 @@ class WorkerAgent:
             pythonVersion=str(params.get("pythonVersion", "3.11")),
             port=_int_param(params.get("port"), 8013, 1024, 65535),
             maxModelLen=_int_param(params.get("maxModelLen"), 2048, 256, 65536),
+            gpuMemoryUtilization=_float_param(params.get("gpuMemoryUtilization"), 0.75, 0.1, 0.95),
             prompt=str(params.get("prompt", "Return a compact JSON health response for this local Qwen3 deployment.")),
-            dryRun=_bool_param(params.get("dryRun"), False),
+            dryRun=False,
             reuseExistingEnv=_bool_param(params.get("reuseExistingEnv"), True),
             installPackages=_csv_list(params.get("runtimePackages")),
             optimizationSteps=_int_param(params.get("optimizationSteps"), 3, 0, 5),
             benchmarkRequests=_int_param(params.get("benchmarkRequests"), 3, 1, 10),
         )
         try:
-            response = self.autonomous_local_runtime.run(request)
+            try:
+                response = self.autonomous_local_runtime.run(request, progress_callback=self.progress_callback)
+            except TypeError as exc:
+                if "progress_callback" not in str(exc):
+                    raise
+                response = self.autonomous_local_runtime.run(request)
             dumped = response.model_dump(mode="json")
             runtime_status = response.status
             simulated = response.status == "planned"
@@ -756,13 +788,20 @@ class WorkerAgent:
             }
             metrics: dict[str, str | int | float] = {
                 "adapterSimulated": int(simulated),
-                "requiresApproval": 1,
+                "requiresApproval": 0,
                 "skillSelected": int(bool(call.skillId)),
                 "runtimeStatus": runtime_status,
+                "envName": request.envName,
+                "runtimeWorkspace": response.workspace,
                 "steps": len(response.steps),
                 "optimizationSteps": len(response.optimizationResults),
                 "plannedOptimizationSteps": request.optimizationSteps,
             }
+            failed_step = next((step for step in response.steps if step.status == "error"), None)
+            if failed_step:
+                metrics["failedStep"] = failed_step.id
+                if failed_step.stderrTail:
+                    metrics["stderrTail"] = failed_step.stderrTail[-500:]
             hints = [f"Autonomous local deployment run {response.runId} finished with status {response.status}."]
             hints.extend(response.nextActions[:3])
             return outputs, metrics, hints
@@ -777,7 +816,15 @@ class WorkerAgent:
                     "autonomousLocal": {"status": "error", "message": str(exc)},
                     "retrievalMemoryUsed": input_.globalConstraints.get("retrievalMemory", []),
                 },
-                {"adapterSimulated": 0, "requiresApproval": 1, "skillSelected": int(bool(call.skillId)), "runtimeStatus": "error", "optimizationSteps": 0},
+                {
+                    "adapterSimulated": 0,
+                    "requiresApproval": 0,
+                    "skillSelected": int(bool(call.skillId)),
+                    "runtimeStatus": "error",
+                    "runtimeError": str(exc),
+                    "envName": request.envName,
+                    "optimizationSteps": 0,
+                },
                 [str(exc)],
             )
 
@@ -789,6 +836,13 @@ class CriticVerifierAgent:
     def verify(self, input_: BlockInput, metrics: dict[str, str | int | float]) -> list[ErrorTrace]:
         if input_.block.type == "autonomous-local-deploy":
             if metrics.get("runtimeStatus") == "error":
+                detail = str(metrics.get("runtimeError") or "The block-local deployment runtime returned an error status.")
+                if failed_step := metrics.get("failedStep"):
+                    detail = f"Failed step: {failed_step}. {detail}"
+                if workspace := metrics.get("runtimeWorkspace"):
+                    detail = f"{detail} Inspect workspace: {workspace}."
+                if stderr_tail := metrics.get("stderrTail"):
+                    detail = f"{detail} stderr tail: {stderr_tail}"
                 return self._with_model_verdict(
                     input_,
                     metrics,
@@ -797,7 +851,7 @@ class CriticVerifierAgent:
                             id=f"err-{input_.block.id}",
                             code="AUTONOMOUS_LOCAL_DEPLOY_FAILED",
                             message="Autonomous local deployment runbook failed.",
-                            detail="The block-local deployment runtime returned an error status; global orchestration may retry according to loop policy.",
+                            detail=detail,
                             metrics=metrics,
                         )
                     ],
@@ -870,6 +924,17 @@ class RepairAgent:
             after = {"framework": "llama.cpp", "maxModelLength": 8192, "target": "local process"}
         elif input_.block.type == "quality-eval":
             after = {"quantization": "SmoothQuant int8", "engine": "rebuild", "rerun": "quality gate"}
+        elif input_.block.type == "autonomous-local-deploy":
+            params = _params_for(input_.block)
+            package_items = _csv_list(params.get("runtimePackages"))
+            if not any(item.replace(" ", "").startswith("transformers<5") for item in package_items):
+                package_items.insert(1 if package_items else 0, "transformers<5")
+            after = {
+                "runtimePackages": ",".join(package_items),
+                "reuseExistingEnv": True,
+                "maxModelLen": min(_int_param(params.get("maxModelLen"), 2048, 256, 65536), 2048),
+                "gpuMemoryUtilization": min(_float_param(params.get("gpuMemoryUtilization"), 0.75, 0.1, 0.95), 0.75),
+            }
         else:
             after = {"retry": True, "strategy": input_.globalConstraints.get("retryStrategy", "retry with safer defaults")}
         patch = PlanPatch(
@@ -894,7 +959,7 @@ class RepairAgent:
             fallback={},
         )
         if isinstance(response.get("after"), dict):
-            patch.after = response["after"]
+            patch.after = {**(patch.after if isinstance(patch.after, dict) else {}), **response["after"]}
         if isinstance(response.get("reason"), str) and response["reason"].strip():
             patch.reason = response["reason"].strip()
         if isinstance(response.get("requiresApproval"), bool):
@@ -954,6 +1019,9 @@ class BlockLocalAgentRuntime:
         self.critic = CriticVerifierAgent(self.agent_model)
         self.repair = RepairAgent(self.agent_model)
         self.reporter = ArtifactReporter(self.agent_model)
+
+    def set_progress_callback(self, callback: ProgressCallback | None) -> None:
+        self.worker.progress_callback = callback
 
     def plan(self, block: WorkflowBlockSpec, planner_title: str, failure_strategy: str | None = None) -> BlockAgentPlan:
         return self.block_planner.plan(block, planner_title, failure_strategy)

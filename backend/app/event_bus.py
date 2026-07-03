@@ -25,6 +25,7 @@ class EventBus:
         loop_id: str | None = None,
         diff: str | None = None,
         metrics: dict[str, str | int | float] | None = None,
+        trace: dict | None = None,
     ) -> ExecutionEvent:
         index = len(self._events[run_id])
         event = ExecutionEvent(
@@ -39,6 +40,7 @@ class EventBus:
             loopId=loop_id,
             diff=diff,
             metrics=metrics,
+            trace=trace,
             timestamp=utc_now_iso(),
         )
         self._events[run_id].append(event)
@@ -56,4 +58,3 @@ class EventBus:
 
     def clear(self) -> None:
         self._events.clear()
-

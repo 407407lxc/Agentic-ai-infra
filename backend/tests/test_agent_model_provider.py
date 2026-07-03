@@ -1,3 +1,5 @@
+import json
+
 from app.block_runtime import BlockLocalAgentRuntime
 from app.directive_compiler import DirectiveCompilerAgent
 from app.llm_provider import AgentModelClient, AgentModelSettings, StaticAgentModelClient
@@ -10,6 +12,76 @@ def test_agent_model_settings_defaults_to_disabled():
 
     assert not client.enabled
     assert client.chat_json(agent="global_planner", task="noop", payload={}, schema_hint={}, fallback={"ok": True}) == {"ok": True}
+
+
+def test_agent_model_settings_accepts_dashscope_env_aliases(monkeypatch):
+    monkeypatch.delenv("AGENT_MODEL_PROVIDER", raising=False)
+    monkeypatch.delenv("AGENT_MODEL_BASE_URL", raising=False)
+    monkeypatch.delenv("AGENT_MODEL_NAME", raising=False)
+    monkeypatch.delenv("AGENT_MODEL_API_KEY", raising=False)
+    monkeypatch.setenv("DASHSCOPE_API_KEY", "sk-test")
+    monkeypatch.setenv("DASHSCOPE_MODEL", "deepseek-v4")
+
+    settings = AgentModelSettings.from_env()
+
+    assert settings.provider == "openai_compatible"
+    assert settings.base_url == "https://dashscope.aliyuncs.com/compatible-mode/v1"
+    assert settings.model == "deepseek-v4"
+    assert settings.api_key == "sk-test"
+
+
+def test_deepseek_v4_provider_path_supports_every_agent(monkeypatch):
+    agent_names = [
+        "global_planner",
+        "block_planner",
+        "worker",
+        "critic",
+        "repair",
+        "artifact_reporter",
+        "directive_compiler",
+        "tbench_worker",
+    ]
+    captured: list[dict] = []
+
+    class FakeResponse:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return False
+
+        def read(self):
+            return json.dumps({"choices": [{"message": {"content": "{\"ok\": true}"}}]}).encode("utf-8")
+
+    def fake_urlopen(request, timeout):
+        captured.append(
+            {
+                "url": request.full_url,
+                "headers": dict(request.header_items()),
+                "payload": json.loads(request.data.decode("utf-8")),
+                "timeout": timeout,
+            }
+        )
+        return FakeResponse()
+
+    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    client = AgentModelClient(
+        AgentModelSettings(
+            provider="openai_compatible",
+            base_url="https://dashscope.aliyuncs.com/compatible-mode/v1",
+            model="deepseek-v4-flash",
+            api_key="sk-test",
+            agent_scope=tuple(agent_names),
+        )
+    )
+
+    for agent_name in agent_names:
+        assert client.chat_json(agent=agent_name, task="smoke", payload={}, schema_hint={}, fallback={}) == {"ok": True}
+
+    assert len(captured) == len(agent_names)
+    assert {item["url"] for item in captured} == {"https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions"}
+    assert {item["payload"]["model"] for item in captured} == {"deepseek-v4-flash"}
+    assert all(item["headers"].get("Authorization") == "Bearer sk-test" for item in captured)
 
 
 def test_global_planner_can_be_enriched_by_agent_model():

@@ -156,6 +156,7 @@ export interface PlannerResult {
   risks: string[]
   branches: string[]
   graph: WorkflowGraph
+  agentTraces?: AgentPromptTrace[]
 }
 
 export interface ParamDecision {
@@ -307,6 +308,35 @@ export interface PlanPatch {
   requiresApproval: boolean
 }
 
+export interface AgentPromptMessage {
+  role: 'system' | 'user' | 'assistant' | string
+  content: string
+}
+
+export interface AgentPromptTrace {
+  id: string
+  agent: string
+  task: string
+  provider?: string
+  model?: string | null
+  baseUrl?: string | null
+  temperature?: number
+  maxTokens?: number
+  payload?: unknown
+  schemaHint?: unknown
+  messages: AgentPromptMessage[]
+  phase: 'request' | 'response' | 'error' | 'skipped' | string
+  status?: 'running' | 'complete' | 'error' | 'skipped' | string
+  reason?: string
+  rawResponse?: string | null
+  parsedResponse?: unknown
+  error?: string
+  runId?: string
+  stageId?: string
+  stage?: string
+  timestamp?: string
+}
+
 export interface DirectiveCompileResponse {
   workflowId: string
   directiveId: string
@@ -314,6 +344,7 @@ export interface DirectiveCompileResponse {
   requiresApproval: boolean
   diffPreview: string[]
   reasoningTrace: string[]
+  agentTraces?: AgentPromptTrace[]
 }
 
 export interface StageDefinition {
@@ -460,6 +491,10 @@ export type ExecutionEventKind =
   | 'error'
   | 'retry'
   | 'api'
+  | 'agent-prompt'
+  | 'step-start'
+  | 'step-progress'
+  | 'step-complete'
 
 export interface ExecutionEvent {
   id: string
@@ -474,12 +509,28 @@ export interface ExecutionEvent {
   timestamp: string
   diff?: string
   metrics?: Record<string, string | number>
+  trace?: AgentPromptTrace
 }
 
 export interface StageRuntime {
   status: StageStatus
   attempt: number
   lastMessage: string
+  progressPct?: number
+  currentStepId?: string
+  currentStepTitle?: string
+  steps?: Record<string, StepProgressState>
+}
+
+export interface StepProgressState {
+  id: string
+  title: string
+  status: 'idle' | 'running' | 'complete' | 'error' | 'skipped'
+  progressPct: number
+  message: string
+  detail?: string
+  updatedAt: string
+  metrics?: Record<string, string | number>
 }
 
 export interface RunSummary {

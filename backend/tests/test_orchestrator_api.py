@@ -2,7 +2,7 @@ from fastapi.testclient import TestClient
 
 from app.event_bus import EventBus
 from app.main import app, event_bus, orchestrator, retrieval_service, store
-from app.models import BlockInput, BlockResult, ErrorTrace, PlanWorkflowRequest, RetrievalKeyInstruction, RetrievalResponse, RetrievalSource, RunCreateRequest
+from app.models import BlockInput, BlockResult, ErrorTrace, PlanPatch, PlanWorkflowRequest, RetrievalKeyInstruction, RetrievalResponse, RetrievalSource, RunCreateRequest
 from app.orchestrator import GlobalWorkflowOrchestrator
 from app.planner import GlobalPlannerAgent
 from app.store import InMemoryStore
@@ -62,6 +62,10 @@ def test_api_plan_block_run_event_stream_and_artifact_schema():
     plan_response = client.post("/api/workflows/plan", json={"prompt": "cpu gguf llama.cpp", "forcedCaseId": "llamacpp-gguf-fallback"})
     assert plan_response.status_code == 200
     payload = plan_response.json()
+    assert payload["agentTraces"]
+    planner_trace = payload["agentTraces"][0]
+    assert planner_trace["agent"] == "global_planner"
+    assert {message["role"] for message in planner_trace["messages"]} >= {"system", "user"}
     workflow_id = payload["workflowId"]
     failure_block_id = payload["graph"]["failureBlockId"]
 
@@ -83,9 +87,22 @@ def test_api_plan_block_run_event_stream_and_artifact_schema():
     assert first_event["kind"] in {"stage-start", "api", "metric", "error", "retry", "stage-complete"}
     assert first_event["stageId"]
 
+    run_summary = client.get(f"/api/workflows/runs/{run_id}")
+    assert run_summary.status_code == 200
+    assert run_summary.json()["status"] in {"running", "complete", "error", "stopped"}
+
     artifacts = client.get(f"/api/workflows/runs/{run_id}/artifacts")
     assert artifacts.status_code == 200
     assert artifacts.json()["artifacts"]
+
+
+def test_api_rejects_freeform_plan_when_planner_agent_is_disabled():
+    client = TestClient(app)
+
+    response = client.post("/api/workflows/plan", json={"prompt": "创建名为test1的conda环境并部署Qwen2.5-0.5B-Instruct"})
+
+    assert response.status_code == 422
+    assert "Planner agent model is disabled" in response.json()["detail"]
 
 
 class FailingUntilAttemptRuntime:
@@ -127,6 +144,127 @@ class FailingUntilAttemptRuntime:
             patches=[],
             nextHints=[f"complete attempt {attempt}"],
         )
+
+
+class PatchAwareRuntime:
+    agent_model = None
+
+    def __init__(self) -> None:
+        self.params_by_block: dict[str, list[dict]] = {}
+
+    def execute(self, input_: BlockInput, planner_title: str) -> BlockResult:
+        attempt = input_.loopContext.attempt if input_.loopContext else 1
+        self.params_by_block.setdefault(input_.block.id, []).append(dict(input_.block.params or {}))
+        if input_.block.id == "autonomous-local-deploy" and attempt == 1:
+            return BlockResult(
+                blockId=input_.block.id,
+                status="error",
+                outputs={"attempt": attempt},
+                artifacts=[],
+                metrics={"attempt": attempt},
+                errors=[
+                    ErrorTrace(
+                        id=f"err-{input_.block.id}-{attempt}",
+                        code="FORCED_PATCH_FAIL",
+                        message="Verifier failed before package repair.",
+                        detail="Forced test failure requiring a scoped block patch.",
+                        metrics={"attempt": attempt},
+                    )
+                ],
+                patches=[
+                    PlanPatch(
+                        id="repair-runtime-packages",
+                        scope="block",
+                        targetId=input_.block.id,
+                        operation="update",
+                        before=input_.block.params or {},
+                        after={"runtimePackages": "vllm==0.11.0,transformers<5"},
+                        reason="Pin transformers below 5 for vLLM tokenizer compatibility.",
+                    )
+                ],
+                nextHints=["retry with pinned transformers"],
+            )
+        return BlockResult(
+            blockId=input_.block.id,
+            status="complete",
+            outputs={"attempt": attempt, "plannerTitle": planner_title},
+            artifacts=[],
+            metrics={"attempt": attempt},
+            errors=[],
+            patches=[],
+            nextHints=["patch applied"],
+        )
+
+
+class ProgressRuntime:
+    agent_model = None
+
+    def __init__(self) -> None:
+        self.progress_callback = None
+
+    def set_progress_callback(self, callback):
+        self.progress_callback = callback
+
+    def execute(self, input_: BlockInput, planner_title: str) -> BlockResult:
+        if self.progress_callback:
+            self.progress_callback(
+                {
+                    "kind": "step-progress",
+                    "message": "安装依赖进行中",
+                    "detail": "uv cache changed",
+                    "metrics": {
+                        "stepId": "install-runtime-packages",
+                        "stepTitle": "Install runtime packages",
+                        "stepIndex": 1,
+                        "stepTotal": 3,
+                        "stepProgressPct": 40,
+                        "progressPct": 20,
+                        "bytesChanged": 1024,
+                    },
+                }
+            )
+        return BlockResult(
+            blockId=input_.block.id,
+            status="complete",
+            outputs={"plannerTitle": planner_title},
+            artifacts=[],
+            metrics={"ok": 1},
+            errors=[],
+            patches=[],
+            nextHints=["done"],
+        )
+
+
+def test_orchestrator_publishes_block_substep_progress_events():
+    planned = GlobalPlannerAgent().plan(PlanWorkflowRequest(prompt="throughput vllm", forcedCaseId="vllm-throughput"))
+    runtime = ProgressRuntime()
+    bus = EventBus()
+    local_store = InMemoryStore()
+    local_orchestrator = GlobalWorkflowOrchestrator(local_store, bus, block_runtime=runtime)
+
+    run = local_orchestrator.create_run(RunCreateRequest(workflowId=planned.workflowId, planner=planned.planner, graph=planned.graph))
+    events = bus.list(run.runId)
+
+    assert run.status == "complete"
+    progress_event = next(event for event in events if event.kind == "step-progress")
+    assert progress_event.metrics["stepId"] == "install-runtime-packages"
+    assert progress_event.metrics["progressPct"] == 20
+
+
+def test_orchestrator_applies_repair_patch_before_retry():
+    planned = GlobalPlannerAgent().plan(
+        PlanWorkflowRequest(prompt="从零开始部署 Qwen/Qwen2.5-0.5B-Instruct 本地 vLLM 推理，benchmark，并进行 3 step 优化")
+    )
+    runtime = PatchAwareRuntime()
+    bus = EventBus()
+    local_store = InMemoryStore()
+    local_orchestrator = GlobalWorkflowOrchestrator(local_store, bus, block_runtime=runtime)
+
+    run = local_orchestrator.create_run(RunCreateRequest(workflowId=planned.workflowId, planner=planned.planner, graph=planned.graph))
+
+    assert run.status == "complete"
+    assert "transformers<5" in runtime.params_by_block["autonomous-local-deploy"][1]["runtimePackages"]
+    assert any(event.stageId == "autonomous-local-deploy" and event.kind == "retry" for event in bus.list(run.runId))
 
 
 def test_orchestrator_retries_until_later_attempt_passes():

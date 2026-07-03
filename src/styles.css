@@ -762,6 +762,67 @@ button.flow-card {
   line-height: 1.4;
 }
 
+.progress-block {
+  display: grid;
+  gap: 5px;
+  min-width: 0;
+}
+
+.progress-block.compact {
+  gap: 4px;
+}
+
+.progress-meta {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  color: var(--muted);
+  font-size: 10px;
+  font-weight: 800;
+}
+
+.progress-meta span {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.progress-meta strong {
+  flex: 0 0 auto;
+  color: var(--ink);
+  font-size: 11px;
+}
+
+.progress-track {
+  display: block;
+  position: relative;
+  width: 100%;
+  height: 7px;
+  overflow: hidden;
+  background: #e8edf5;
+  border: 1px solid #d9e2ef;
+  border-radius: 999px;
+}
+
+.progress-track > span {
+  display: block;
+  height: 100%;
+  background: linear-gradient(90deg, var(--blue), var(--teal));
+  border-radius: inherit;
+  transition: width 220ms ease;
+}
+
+.flow-card.is-complete .progress-track > span {
+  background: var(--green);
+}
+
+.flow-card.is-error .progress-track > span {
+  background: var(--rose);
+}
+
 .flow-connector {
   display: inline-flex;
   position: relative;
@@ -1249,6 +1310,31 @@ button.flow-card {
   font-size: 12px;
 }
 
+.step-live-status {
+  display: grid;
+  gap: 7px;
+  margin-top: 10px;
+  padding: 10px;
+  background: #f8fbff;
+  border: 1px solid #cfe0ff;
+  border-radius: 8px;
+}
+
+.step-live-status p {
+  margin: 0;
+  color: var(--ink);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.step-live-status small {
+  display: block;
+  overflow-wrap: anywhere;
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.4;
+}
+
 .trace-layout {
   grid-template-columns: 1fr;
 }
@@ -1637,6 +1723,10 @@ button.flow-card {
   background: #ecfdf5;
 }
 
+.event-item.agent-prompt {
+  background: #f8fafc;
+}
+
 .event-time span,
 .event-time small,
 .event-item small {
@@ -1674,6 +1764,33 @@ button.flow-card {
   line-height: 1.45;
 }
 
+.event-trace-details {
+  margin-top: 8px;
+}
+
+.event-trace-details summary {
+  color: var(--blue);
+  cursor: pointer;
+  font-size: 11px;
+  font-weight: 900;
+}
+
+.event-trace-details pre {
+  max-height: 180px;
+  margin: 7px 0 0;
+  padding: 8px;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: #31415a;
+  background: #eef2f7;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  font-family: "Cascadia Code", Consolas, monospace;
+  font-size: 11px;
+  line-height: 1.45;
+}
+
 .empty-log {
   display: flex;
   height: 100%;
@@ -1686,7 +1803,7 @@ button.flow-card {
 
 .tabbar {
   display: grid;
-  grid-template-columns: repeat(4, 1fr);
+  grid-template-columns: repeat(5, 1fr);
   gap: 8px;
   padding: 12px;
   border-bottom: 1px solid var(--line);
@@ -1716,6 +1833,155 @@ button.flow-card {
   min-height: 0;
   overflow: auto;
   padding: 14px;
+}
+
+.debug-scroll {
+  background: #fbfcfe;
+}
+
+.debug-trace-list {
+  display: grid;
+  gap: 10px;
+}
+
+.debug-trace-list > small {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.debug-trace-item {
+  display: grid;
+  gap: 10px;
+  padding: 12px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-left: 4px solid var(--blue);
+  border-radius: 8px;
+}
+
+.debug-trace-item.response {
+  border-left-color: var(--green);
+}
+
+.debug-trace-item.error {
+  border-left-color: var(--rose);
+}
+
+.debug-trace-item.skipped {
+  border-left-color: var(--amber);
+}
+
+.debug-trace-item header {
+  display: flex;
+  min-width: 0;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.debug-trace-item header div {
+  min-width: 0;
+}
+
+.debug-trace-item header strong,
+.debug-meta-grid strong {
+  display: block;
+  overflow-wrap: anywhere;
+  font-size: 12px;
+}
+
+.debug-trace-item header small {
+  display: block;
+  margin-top: 3px;
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.35;
+}
+
+.debug-trace-item header > span {
+  padding: 4px 7px;
+  color: var(--blue);
+  background: #eef4ff;
+  border: 1px solid #bdd0ff;
+  border-radius: 6px;
+  font-size: 10px;
+  font-weight: 900;
+  text-transform: uppercase;
+}
+
+.debug-meta-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.debug-meta-grid div {
+  min-width: 0;
+  padding: 8px;
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+}
+
+.debug-meta-grid span {
+  display: block;
+  color: var(--muted);
+  font-size: 10px;
+  font-weight: 900;
+  text-transform: uppercase;
+}
+
+.debug-trace-item p {
+  margin: 0;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.trace-error-copy {
+  color: var(--rose) !important;
+}
+
+.prompt-message-list {
+  display: grid;
+  gap: 8px;
+}
+
+.prompt-message {
+  min-width: 0;
+}
+
+.prompt-message span,
+.debug-trace-item summary {
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 900;
+  text-transform: uppercase;
+}
+
+.prompt-message pre,
+.debug-trace-item details pre {
+  max-height: 220px;
+  margin: 5px 0 0;
+  padding: 9px;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: #263449;
+  background: #f8fafc;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  font-family: "Cascadia Code", Consolas, monospace;
+  font-size: 11px;
+  line-height: 1.45;
+}
+
+.debug-trace-item details {
+  min-width: 0;
+}
+
+.debug-trace-item summary {
+  cursor: pointer;
 }
 
 .selected-stage,

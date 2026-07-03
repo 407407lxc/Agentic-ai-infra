@@ -54,7 +54,7 @@ bash scripts/stop-wsl.sh
 
 ## Local Qwen3-4B Agent Simulation
 
-The simulated training/deployment scenario uses a real local Qwen3-4B model as the planner, critic/repair, and artifact reporter model. Tool, training, Python, shell, and Kubernetes actions remain simulated and approval-gated.
+The training/deployment scenario can use a real local Qwen3-4B model as the planner, critic/repair, and artifact reporter model. The autonomous-local block executes the local deployment runbook from the backend.
 
 ```bash
 cd /root/workspace/agentic-ai-infra
@@ -109,24 +109,24 @@ global_planner, block_planner, worker, critic, repair, artifact_reporter, direct
 
 ## Autonomous From-Zero Local Runbook
 
-The backend can be granted permission to run a constrained local deployment runbook:
+The backend runs the local deployment runbook by default:
 
 ```text
 create conda env -> install runtime packages -> download model -> start vLLM -> health check -> inference smoke test
 ```
 
-Grant permission by exporting execution variables before backend startup:
+Optional execution variables before backend startup:
 
 ```bash
 cd /root/workspace/agentic-ai-infra
 bash scripts/stop-wsl.sh
 export AGENT_EXECUTION_MODE=autonomous-local
-export AGENT_EXECUTION_WORKSPACE=/root/workspace/agentic-ai-runs
+export AGENT_EXECUTION_WORKSPACE=/root/workspace/agentic-ai-infra/runs/autonomous-local
 export AGENT_CONDA_EXE=/root/miniconda3/bin/conda
 bash scripts/start-wsl.sh
 ```
 
-Plan only:
+Execute directly:
 
 ```bash
 curl -sS -X POST http://127.0.0.1:8000/api/agents/autonomous-local/runs \
@@ -137,28 +137,11 @@ curl -sS -X POST http://127.0.0.1:8000/api/agents/autonomous-local/runs \
     "envName": "agentic-model-runtime",
     "pythonVersion": "3.11",
     "port": 8010,
-    "maxModelLen": 2048,
-    "dryRun": true
+    "maxModelLen": 2048
   }'
 ```
 
-Execute:
-
-```bash
-curl -sS -X POST http://127.0.0.1:8000/api/agents/autonomous-local/runs \
-  -H 'Content-Type: application/json' \
-  -d '{
-    "modelId": "Qwen/Qwen2.5-0.5B-Instruct",
-    "modelSource": "huggingface",
-    "envName": "agentic-model-runtime",
-    "pythonVersion": "3.11",
-    "port": 8010,
-    "maxModelLen": 2048,
-    "dryRun": false
-  }'
-```
-
-The model/agent does not receive arbitrary shell authority. The backend runs a fixed allowlisted runbook and records `run.json` under `AGENT_EXECUTION_WORKSPACE`.
+The backend records `run.json` under `AGENT_EXECUTION_WORKSPACE`.
 
 ## Recreate Environment
 

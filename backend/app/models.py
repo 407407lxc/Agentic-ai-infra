@@ -17,7 +17,19 @@ WorkflowLoopType = Literal["retry", "repair", "optimization", "validation", "rol
 WorkflowParamValue = str | int | float | bool
 PatchScope = Literal["workflow", "loop", "block", "step", "instruction", "param"]
 PatchOperation = Literal["add", "update", "remove"]
-ExecutionEventKind = Literal["stage-start", "stage-complete", "info", "metric", "error", "retry", "api"]
+ExecutionEventKind = Literal[
+    "stage-start",
+    "stage-complete",
+    "info",
+    "metric",
+    "error",
+    "retry",
+    "api",
+    "agent-prompt",
+    "step-start",
+    "step-progress",
+    "step-complete",
+]
 SkillSideEffect = Literal["none", "network", "filesystem", "process", "deployment", "gpu", "cost", "external-api"]
 
 
@@ -340,6 +352,7 @@ class ExecutionEvent(ApiModel):
     loopId: str | None = None
     diff: str | None = None
     metrics: dict[str, str | int | float] | None = None
+    trace: dict[str, Any] | None = None
 
 
 class StageRuntime(ApiModel):
@@ -374,6 +387,7 @@ class PlanWorkflowResponse(ApiModel):
     reasoningTrace: list[str]
     revision: str
     edgeContracts: list[EdgeDataContract] = Field(default_factory=list)
+    agentTraces: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class RunCreateRequest(ApiModel):
@@ -443,6 +457,7 @@ class DirectiveCompileResponse(ApiModel):
     requiresApproval: bool
     diffPreview: list[str]
     reasoningTrace: list[str]
+    agentTraces: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class RetryRunRequest(ApiModel):
@@ -473,8 +488,9 @@ class AutonomousLocalRunRequest(ApiModel):
     backend: Literal["vllm"] = "vllm"
     port: int = 8010
     maxModelLen: int = 2048
+    gpuMemoryUtilization: float = Field(default=0.75, ge=0.1, le=0.95)
     prompt: str = "Return JSON: {\"ok\": true, \"message\": \"pong\"}."
-    dryRun: bool = True
+    dryRun: bool = False
     reuseExistingEnv: bool = True
     installPackages: list[str] = Field(default_factory=list)
     optimizationSteps: int = Field(default=0, ge=0, le=5)

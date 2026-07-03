@@ -6,6 +6,7 @@ Agentic AI Infra 是一个前后端一体的 agent workflow 原型。它不是�
 
 - [Architecture README](ARCHITECTURE_README.md): 面向快速理解项目架构、正式执行路径、核心模块和启动方式。
 - [Project Deep Dive](docs/project-deep-dive.md): 十分详尽的项目文档，覆盖后端、前端、agent runtime、skills、retrieval、Qwen3-4B workflow、安全边界、测试和故障排查。
+- [T-Bench / Harbor Adapter](docs/tbench-harbor-adapter.md): Harbor custom agent 适配、`T-Bench` conda 环境、测试命令和当前真实运行 blocker。
 
 ## Runtime Boundary
 
@@ -69,15 +70,11 @@ export AGENT_MODEL_NAME=qwen3-4b-agent
 
 Supported agent scopes: `global_planner`, `block_planner`, `worker`, `critic`, `repair`, `artifact_reporter`, `directive_compiler`, or `all`.
 
-## Safety
+## Runtime
 
-The legacy fake-run mode has been removed. External-effect-capable adapters still remain approval-gated:
+The autonomous-local path executes by default. The `autonomous-local-deploy` block creates or reuses a conda env, installs runtime packages, downloads or reuses model files, starts vLLM, runs health and inference checks, and records artifacts under `runs/autonomous-local`.
 
-- `shell`, `python`, and `kubernetes` do not execute real side effects unless an explicit runtime path allows it.
-- Side-effect-shaped actions such as download, deploy, start, write, publish, allocate, and release are marked `requiresApproval`.
-- Pure control-plane blocks use the `internal` adapter.
-- Block-local plans are annotated with a project-native skill catalog. Skills describe capability, supported block types/adapters, IO contracts, safety policy, and instruction templates. The global orchestrator schedules blocks; the block-local runtime selects skills and routes adapter calls.
-- The backend includes a read-only online retrieval subsystem. It can search source catalogs, fetch bounded public documentation URLs, extract key setup instructions, and store those instructions as retrieval memory for later block context.
+Pure control-plane blocks use the `internal` adapter. Block-local plans are annotated with the project-native skill catalog; the global orchestrator schedules blocks, and the block-local runtime selects skills and routes work.
 
 ## Main APIs
 

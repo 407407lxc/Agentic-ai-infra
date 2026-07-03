@@ -40,6 +40,7 @@ import {
   createWorkflowRunWithBackend,
   fetchBlockAgentPlan,
   fetchBlockSkills,
+  fetchWorkflowRunSummary,
   planWorkflowWithBackend,
   retryWorkflowRunWithBackend,
   subscribeToWorkflowRunEvents,
@@ -51,6 +52,7 @@ import {
 } from './services/workflowPlannerPreview'
 import type {
   AgentInstruction,
+  AgentPromptTrace,
   AgentStep,
   AppTestCase,
   BlockAgentPlan,
@@ -62,6 +64,7 @@ import type {
   RunSummary,
   SkillDefinition,
   StageRuntime,
+  StepProgressState,
   UserDirective,
   WorkflowBlockCategory,
   WorkflowBlockData,
@@ -71,7 +74,7 @@ import type {
   WorkflowLoopPolicy,
 } from './types'
 
-type InspectorTab = 'context' | 'directive' | 'api' | 'tests'
+type InspectorTab = 'context' | 'directive' | 'api' | 'debug' | 'tests'
 
 const initialPlannerResult = buildPlannerResult(plannerCases[0].prompt, plannerCases[0].id)
 
@@ -94,22 +97,44 @@ const categoryIcons: Record<WorkflowBlockCategory, LucideIcon> = {
 }
 
 const edgeKindLabels = {
-  normal: 'normal',
-  condition: 'condition',
-  error: 'error',
-  retry: 'retry',
-  rollback: 'rollback',
-  parallel: 'parallel',
-  'human-approval': 'human approval',
+  normal: '常规',
+  condition: '条件',
+  error: '错误',
+  retry: '重试',
+  rollback: '回滚',
+  parallel: '并行',
+  'human-approval': '人工确认',
 } as const
 
 const loopTypeLabels: Record<WorkflowLoopPolicy['type'], string> = {
-  retry: 'retry',
-  repair: 'repair',
-  optimization: 'optimization',
-  validation: 'validation',
-  rollback: 'rollback',
-  'human-review': 'human review',
+  retry: '重试',
+  repair: '修复',
+  optimization: '优化',
+  validation: '校验',
+  rollback: '回滚',
+  'human-review': '人工复核',
+}
+
+const eventKindLabels: Record<ExecutionEvent['kind'], string> = {
+  'stage-start': 'Block 开始',
+  'stage-complete': 'Block 完成',
+  info: '信息',
+  metric: '指标',
+  error: '错误',
+  retry: '重试',
+  api: '接口',
+  'agent-prompt': 'Agent Prompt',
+  'step-start': '子步骤开始',
+  'step-progress': '子步骤进度',
+  'step-complete': '子步骤完成',
+}
+
+const statusLabels: Record<StageRuntime['status'], string> = {
+  idle: '等待',
+  running: '运行中',
+  complete: '完成',
+  error: '错误',
+  paused: '暂停',
 }
 
 function statusIcon(status: StageRuntime['status']) {
@@ -148,7 +173,77 @@ function graphFromState(blocks: WorkflowBlockSpec[], edges: WorkflowEdgeSpec[], 
 }
 
 function formatEventKind(kind: ExecutionEvent['kind']) {
-  return kind.replace('-', ' ')
+  return eventKindLabels[kind] ?? kind
+}
+
+function formatStatus(status: StageRuntime['status']) {
+  return statusLabels[status] ?? status
+}
+
+function numberMetric(metrics: ExecutionEvent['metrics'] | undefined, key: string) {
+  const value = metrics?.[key]
+  return typeof value === 'number' ? value : undefined
+}
+
+function stringMetric(metrics: ExecutionEvent['metrics'] | undefined, key: string) {
+  const value = metrics?.[key]
+  return typeof value === 'string' ? value : undefined
+}
+
+function clampProgress(value: number | undefined, fallback = 0) {
+  if (value === undefined || Number.isNaN(value)) return fallback
+  return Math.max(0, Math.min(100, Math.round(value)))
+}
+
+function stepStateFromEvent(eventItem: ExecutionEvent, current?: StepProgressState): StepProgressState | null {
+  const stepId = stringMetric(eventItem.metrics, 'stepId')
+  if (!stepId) return null
+  const title = stringMetric(eventItem.metrics, 'stepTitle') ?? current?.title ?? stepId
+  const progressPct = clampProgress(numberMetric(eventItem.metrics, 'stepProgressPct'), current?.progressPct ?? 0)
+  const status: StepProgressState['status'] =
+    eventItem.kind === 'step-complete'
+      ? eventItem.message.includes('失败') || eventItem.message.includes('中断')
+        ? 'error'
+        : 'complete'
+      : 'running'
+  return {
+    id: stepId,
+    title,
+    status,
+    progressPct: status === 'complete' ? 100 : progressPct,
+    message: eventItem.message,
+    detail: eventItem.detail,
+    updatedAt: eventItem.timestamp,
+    metrics: eventItem.metrics,
+  }
+}
+
+function blockProgressFromRuntime(stage?: StageRuntime) {
+  if (!stage) return 0
+  if (stage.status === 'complete') return 100
+  if (stage.status === 'error') return stage.progressPct ?? 0
+  return clampProgress(stage.progressPct, stage.status === 'running' ? 5 : 0)
+}
+
+function formatTraceValue(value: unknown) {
+  if (value === undefined || value === null || value === '') return ''
+  if (typeof value === 'string') return value
+  try {
+    return JSON.stringify(value, null, 2)
+  } catch {
+    return String(value)
+  }
+}
+
+function traceFromEvent(eventItem: ExecutionEvent): AgentPromptTrace | null {
+  if (!eventItem.trace) return null
+  return {
+    ...eventItem.trace,
+    runId: eventItem.runId,
+    stageId: eventItem.stageId,
+    stage: eventItem.stage,
+    timestamp: eventItem.timestamp,
+  }
 }
 
 function patchBranchMessages(branches: ConversationBranch[], branchId: string, messages: ConversationMessage[]) {
@@ -318,7 +413,9 @@ export function App() {
   const [directives, setDirectives] = useState<UserDirective[]>([])
   const [runtime, setRuntime] = useState<Record<string, StageRuntime>>(() => createInitialWorkflowRuntime(initialPlannerResult.graph.blocks))
   const [events, setEvents] = useState<ExecutionEvent[]>([])
+  const [debugTraces, setDebugTraces] = useState<AgentPromptTrace[]>(initialPlannerResult.agentTraces ?? [])
   const [currentRun, setCurrentRun] = useState<RunSummary | null>(null)
+  const [isPlanning, setIsPlanning] = useState(false)
   const [isRunning, setIsRunning] = useState(false)
   const [blockPlanCache, setBlockPlanCache] = useState<Record<string, BlockAgentPlan>>({})
   const [blockSkillCache, setBlockSkillCache] = useState<Record<string, SkillDefinition[]>>({})
@@ -357,6 +454,12 @@ export function App() {
     if (!selectedPlan || !activeStepId) return null
     return selectedPlan.steps.find((step) => step.id === activeStepId) ?? null
   }, [activeStepId, selectedPlan])
+  const selectedBlockRuntime = selectedBlockSpec ? runtime[selectedBlockSpec.id] : undefined
+  const selectedRuntimeSteps = selectedBlockRuntime?.steps ?? {}
+  const selectedStepProgress = activeStepId ? selectedRuntimeSteps[activeStepId] : undefined
+  const selectedEffectiveStepProgress =
+    selectedStepProgress ??
+    (selectedStep?.id.includes('execute-runbook') ? selectedRuntimeSteps[selectedBlockRuntime?.currentStepId ?? ''] : undefined)
   const selectedInstruction = useMemo<AgentInstruction | null>(() => {
     if (!selectedStep || !activeInstructionId) return null
     return selectedStep.instructions.find((instruction) => instruction.id === activeInstructionId) ?? null
@@ -376,9 +479,16 @@ export function App() {
   const blockEvents = useMemo(() => events.filter((event) => event.stageId === activeBlockId), [activeBlockId, events])
   const instructionEvents = useMemo(() => {
     if (!selectedBlockData) return []
-    return events.filter((event) => event.stageId === selectedBlockData.blockId).slice(0, 4)
-  }, [events, selectedBlockData])
+    return events
+      .filter((event) => event.stageId === selectedBlockData.blockId)
+      .filter((event) => !activeStepId || stringMetric(event.metrics, 'stepId') === activeStepId || !stringMetric(event.metrics, 'stepId'))
+      .slice(0, 4)
+  }, [activeStepId, events, selectedBlockData])
   const latestError = useMemo(() => events.find((eventItem) => eventItem.kind === 'error'), [events])
+  const visibleDebugTraces = useMemo(
+    () => (activeBlockId ? debugTraces.filter((trace) => !trace.stageId || trace.stageId === activeBlockId) : debugTraces),
+    [activeBlockId, debugTraces],
+  )
   const completedCount = useMemo(() => Object.values(runtime).filter((stage) => stage.status === 'complete').length, [runtime])
   const errorCount = useMemo(() => Object.values(runtime).filter((stage) => stage.status === 'error').length, [runtime])
   const currentBlock = workflowBlocks.find((block) => runtime[block.id]?.status === 'running')
@@ -463,12 +573,17 @@ export function App() {
     const nextGraph = graphFromState(workflowBlocks, workflowEdges, activePlanner)
     setRuntime(createInitialWorkflowRuntime(nextGraph.blocks))
     setEvents([])
+    setDebugTraces([])
     setCurrentRun(null)
     setIsRunning(false)
   }, [activePlanner, workflowBlocks, workflowEdges])
 
   const applyEvent = useCallback((eventItem: ExecutionEvent) => {
-    setEvents((currentEvents) => [eventItem, ...currentEvents].slice(0, 120))
+    setEvents((currentEvents) => [eventItem, ...currentEvents].slice(0, 300))
+    const trace = traceFromEvent(eventItem)
+    if (trace) {
+      setDebugTraces((currentTraces) => [trace, ...currentTraces].slice(0, 500))
+    }
     setRuntime((currentRuntime) => {
       const currentBlockRuntime = currentRuntime[eventItem.stageId] ?? { status: 'idle', attempt: 0, lastMessage: 'Waiting' }
       let status: StageRuntime['status'] = currentBlockRuntime.status
@@ -477,7 +592,14 @@ export function App() {
       if (eventItem.kind === 'stage-complete') status = 'complete'
       if (eventItem.kind === 'error') status = 'error'
       if (eventItem.kind === 'retry') status = 'running'
+      if (eventItem.kind === 'step-start' || eventItem.kind === 'step-progress') status = 'running'
+      if (eventItem.kind === 'step-complete' && status === 'idle') status = 'running'
       if ((eventItem.kind === 'api' || eventItem.kind === 'metric' || eventItem.kind === 'info') && status === 'idle') status = 'running'
+
+      const stepState = stepStateFromEvent(eventItem, currentBlockRuntime.steps?.[stringMetric(eventItem.metrics, 'stepId') ?? ''])
+      const progressPct = eventItem.kind === 'stage-complete'
+        ? 100
+        : clampProgress(numberMetric(eventItem.metrics, 'progressPct'), currentBlockRuntime.progressPct ?? (status === 'running' ? 5 : 0))
 
       return {
         ...currentRuntime,
@@ -485,6 +607,15 @@ export function App() {
           status,
           attempt: Math.max(currentBlockRuntime.attempt, eventItem.attempt),
           lastMessage: eventItem.message,
+          progressPct,
+          currentStepId: stepState?.id ?? currentBlockRuntime.currentStepId,
+          currentStepTitle: stepState?.title ?? currentBlockRuntime.currentStepTitle,
+          steps: stepState
+            ? {
+                ...(currentBlockRuntime.steps ?? {}),
+                [stepState.id]: stepState,
+              }
+            : currentBlockRuntime.steps,
         },
       }
     })
@@ -493,18 +624,26 @@ export function App() {
   const generateWorkflow = useCallback(
     async (prompt: string, forcedCaseId?: string) => {
       stopRun()
+      setIsPlanning(true)
+      setBranches((currentBranches) =>
+        patchBranchMessages(currentBranches, activeBranchId, [
+          message('user', prompt),
+          message('system', 'Planner request sent to backend. Waiting for agent response...'),
+        ]),
+      )
       let planner: PlannerResult
       try {
         planner = await planWorkflowWithBackend(prompt, activeBranchId, forcedCaseId)
       } catch (error) {
         setBranches((currentBranches) =>
           patchBranchMessages(currentBranches, activeBranchId, [
-            message('user', prompt),
             message('system', `Backend planner failed: ${error instanceof Error ? error.message : 'unknown error'}`),
           ]),
         )
+        setIsPlanning(false)
         return
       }
+      setIsPlanning(false)
       setActivePlanner(planner)
       setActivePlannerCaseId(planner.id)
       setPlannerPrompt(planner.prompt)
@@ -512,6 +651,7 @@ export function App() {
       setWorkflowEdges(planner.graph.edges)
       setRuntime(createInitialWorkflowRuntime(planner.graph.blocks))
       setEvents([])
+      setDebugTraces(planner.agentTraces ?? [])
       setCurrentRun(null)
       setBlockPlanCache({})
       setBlockSkillCache({})
@@ -519,7 +659,6 @@ export function App() {
       resetSelection()
       setBranches((currentBranches) =>
         patchBranchMessages(currentBranches, activeBranchId, [
-          message('user', planner.prompt),
           message('assistant', `Planner generated a runbook with ${planner.graph.blocks.length} blocks and ${planner.branches.join(', ')}.`),
         ]),
       )
@@ -540,9 +679,15 @@ export function App() {
     try {
       const run = await createWorkflowRunWithBackend({ prompt: plannerPrompt, planner, graph: nextGraph, branchId: activeBranchId })
       setCurrentRun({ ...run, status: 'running' })
-      subscriptionRef.current = subscribeToWorkflowRunEvents(run.id, applyEvent, () => {
-        setIsRunning(false)
-        setCurrentRun((current) => (current ? { ...current, status: 'complete' } : current))
+      subscriptionRef.current = subscribeToWorkflowRunEvents(run.id, applyEvent, async () => {
+        try {
+          const summary = await fetchWorkflowRunSummary(run.id)
+          setCurrentRun((current) => (current ? { ...current, ...summary } : summary))
+        } catch {
+          setCurrentRun((current) => (current ? { ...current, status: 'stopped' } : current))
+        } finally {
+          setIsRunning(false)
+        }
       })
     } catch (error) {
       const runId = `backend-error-${Date.now().toString(36)}`
@@ -674,6 +819,7 @@ export function App() {
         diffPreview: compiled.diffPreview,
         createdAt: new Date().toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' }),
       }
+      setDebugTraces((currentTraces) => [...(compiled.agentTraces ?? []), ...currentTraces].slice(0, 500))
     } catch {
       directive = {
         id: `directive-${Date.now().toString(36)}`,
@@ -712,15 +858,15 @@ export function App() {
             <Workflow size={20} />
           </span>
           <div>
-            <span>Runbook workspace</span>
-            <h1>Model Infra Agent</h1>
+            <span>运行工作台</span>
+            <h1>模型基础设施 Agent</h1>
           </div>
         </div>
 
         <section className="side-section">
           <div className="section-title">
             <Wand2 size={15} />
-            <span>Planner Cases</span>
+            <span>计划案例</span>
           </div>
           <div className="scenario-list">
             {plannerCases.map((plannerCase) => (
@@ -741,8 +887,8 @@ export function App() {
         <section className="side-section">
           <div className="section-title">
             <GitBranch size={15} />
-            <span>Branches</span>
-            <button type="button" title="Fork branch" onClick={forkBranch}>
+            <span>分支</span>
+            <button type="button" title="创建分支" onClick={forkBranch}>
               <GitBranch size={14} />
             </button>
           </div>
@@ -757,7 +903,7 @@ export function App() {
                 <span className={clsx('branch-dot', branch.status)} />
                 <div>
                   <strong>{branch.title}</strong>
-                  <small>{branch.parentId ? `from ${branch.parentId}` : 'root'}</small>
+                  <small>{branch.parentId ? `来自 ${branch.parentId}` : '根分支'}</small>
                 </div>
               </button>
             ))}
@@ -779,8 +925,8 @@ export function App() {
             ))}
           </div>
           <div className="composer">
-            <input value={composer} onChange={(eventItem) => setComposer(eventItem.target.value)} placeholder="Branch note" />
-            <button type="button" title="Save note" onClick={addMessage}>
+            <input value={composer} onChange={(eventItem) => setComposer(eventItem.target.value)} placeholder="分支备注" />
+            <button type="button" title="保存备注" onClick={addMessage}>
               <Save size={15} />
             </button>
           </div>
@@ -790,26 +936,26 @@ export function App() {
       <main className="main-pane">
         <header className="topbar planner-topbar">
           <div>
-            <span className="eyebrow">agentic runbook workspace</span>
+            <span className="eyebrow">Agent 运行工作台</span>
             <h2>{activePlanner.title}</h2>
             <p>{activePlanner.graph.expectedOutcome}</p>
           </div>
           <div className="run-actions">
-            <button className="primary-action" type="button" title="Generate workflow" onClick={() => generateWorkflow(plannerPrompt)}>
+            <button className="primary-action" type="button" title="生成计划" onClick={() => generateWorkflow(plannerPrompt)} disabled={isPlanning}>
               <Wand2 size={16} />
-              <span>Plan</span>
+              <span>{isPlanning ? '规划中' : '规划'}</span>
             </button>
-            <button className="primary-action" type="button" title="Run workflow through backend" onClick={startRun} disabled={isRunning}>
+            <button className="primary-action" type="button" title="让后端执行工作流" onClick={startRun} disabled={isRunning || isPlanning}>
               <Play size={16} />
-              <span>Run</span>
+              <span>运行</span>
             </button>
-            <button type="button" title="Stop run" onClick={stopRun} disabled={!isRunning}>
+            <button type="button" title="停止运行" onClick={stopRun} disabled={!isRunning}>
               <CircleStop size={16} />
             </button>
-            <button type="button" title="Retry failed block" onClick={retryFailedBlock} disabled={!latestError || isRunning}>
+            <button type="button" title="重试失败 Block" onClick={retryFailedBlock} disabled={!latestError || isRunning}>
               <RotateCcw size={16} />
             </button>
-            <button type="button" title="Reset run" onClick={resetRun}>
+            <button type="button" title="重置运行" onClick={resetRun}>
               <History size={16} />
             </button>
           </div>
@@ -844,8 +990,8 @@ export function App() {
         <section className="plan-stack-shell" ref={planStackRef}>
           <div className="flow-header">
             <div>
-              <span className="eyebrow">plan stack</span>
-              <h3>Workflow, block plan, step detail, action trace</h3>
+              <span className="eyebrow">计划栈</span>
+              <h3>工作流、Block 计划、步骤细节、动作轨迹</h3>
             </div>
             <div className="run-meta">
               <span>{currentRun?.id ?? `${workflowBlocks.length} blocks / ${workflowEdges.length} edges / ${graph.loops.length} loops`}</span>
@@ -857,10 +1003,10 @@ export function App() {
             <section className="stack-panel">
               <div className="stack-panel-header">
                 <div>
-                  <span>Level 0</span>
-                  <h4>Workflow Runbook</h4>
+                  <span>层级 0</span>
+                  <h4>工作流 Runbook</h4>
                 </div>
-                <small>{workflowBlocks.length} blocks / {graph.loops.length} loops</small>
+                <small>{workflowBlocks.length} 个 Block / {graph.loops.length} 个循环</small>
               </div>
               {graph.loops.length ? (
                 <div className="loop-policy-strip">
@@ -873,7 +1019,7 @@ export function App() {
                     >
                       <span>{loopTypeLabels[loopPolicy.type]}</span>
                       <strong>{loopPolicy.label}</strong>
-                      <small>max {loopPolicy.maxIterations}</small>
+                      <small>最多 {loopPolicy.maxIterations}</small>
                     </button>
                   ))}
                 </div>
@@ -905,9 +1051,19 @@ export function App() {
                         </span>
                         <StatusIcon size={15} />
                       </div>
-                      <strong>{data.label}</strong>
-                      <small>{data.summary}</small>
-                      {outgoingEdges.length ? (
+	                      <strong>{data.label}</strong>
+	                      <small>{data.summary}</small>
+	                      <div className="progress-block">
+	                        <div className="progress-meta">
+	                          <span>{formatStatus(data.status)}</span>
+	                          <strong>{blockProgressFromRuntime(runtime[block.id])}%</strong>
+	                        </div>
+	                        <span className="progress-track">
+	                          <span style={{ width: `${blockProgressFromRuntime(runtime[block.id])}%` }} />
+	                        </span>
+	                        {runtime[block.id]?.currentStepTitle ? <small>当前：{runtime[block.id]?.currentStepTitle}</small> : null}
+	                      </div>
+	                      {outgoingEdges.length ? (
                         <div className="flow-branches">
                           {outgoingEdges.map((edge) => (
                             <span key={edge.id} className={clsx('edge-chip', edge.kind)}>
@@ -925,10 +1081,10 @@ export function App() {
             <section className="stack-panel">
               <div className="stack-panel-header">
                 <div>
-                  <span>Level 1</span>
-                  <h4>Block Agent Plan</h4>
+                  <span>层级 1</span>
+                  <h4>Block Agent 计划</h4>
                 </div>
-                {selectedPlan ? <small>{selectedPlan.steps.length} steps / {selectedPlanSkillIds.length} skills</small> : <small>empty</small>}
+                {selectedPlan ? <small>{selectedPlan.steps.length} 个步骤 / {selectedPlanSkillIds.length} 个技能</small> : <small>空</small>}
               </div>
               {selectedPlan && selectedBlockData ? (
                 <div className="block-plan-layout">
@@ -954,60 +1110,88 @@ export function App() {
                     columns={Math.min(flowColumns, 3)}
                     className="step-flow"
                     getKey={(item) => item.id}
-                    renderItem={(item, index) => (
-                      <button
-                        type="button"
-                        className={clsx('flow-card step-flow-card', item.id === activeStepId && 'is-active')}
-                        onClick={() => selectStep(item.id)}
-                      >
-                        <div className="flow-card-top">
-                          <span className="flow-index">{String(index + 1).padStart(2, '0')}</span>
-                          <span className="adapter-pill">{item.adapter}</span>
-                        </div>
-                        <strong>{item.title}</strong>
-                        <small>{item.purpose}</small>
-                        {item.skillIds?.[0] ? (
-                          <span className="skill-pill">{selectedSkillNameById.get(item.skillIds[0]) ?? item.skillIds[0]}</span>
-                        ) : null}
-                      </button>
-                    )}
-                  />
+	                    renderItem={(item, index) => {
+	                      const runtimeStep = selectedRuntimeSteps[item.id] ?? (item.id.includes('execute-runbook') ? selectedRuntimeSteps[selectedBlockRuntime?.currentStepId ?? ''] : undefined)
+	                      const stepPct = runtimeStep?.progressPct ?? (runtimeStep?.status === 'complete' ? 100 : 0)
+	                      return (
+	                        <button
+	                          type="button"
+	                          className={clsx('flow-card step-flow-card', item.id === activeStepId && 'is-active', runtimeStep && `is-${runtimeStep.status}`)}
+	                          onClick={() => selectStep(item.id)}
+	                        >
+	                          <div className="flow-card-top">
+	                            <span className="flow-index">{String(index + 1).padStart(2, '0')}</span>
+	                            <span className="adapter-pill">{item.adapter}</span>
+	                          </div>
+	                          <strong>{item.title}</strong>
+	                          <small>{runtimeStep?.message ?? item.purpose}</small>
+	                          {runtimeStep ? (
+	                            <div className="progress-block compact">
+	                              <div className="progress-meta">
+	                                <span>{runtimeStep.title}</span>
+	                                <strong>{stepPct}%</strong>
+	                              </div>
+	                              <span className="progress-track">
+	                                <span style={{ width: `${stepPct}%` }} />
+	                              </span>
+	                            </div>
+	                          ) : null}
+	                          {item.skillIds?.[0] ? (
+	                            <span className="skill-pill">{selectedSkillNameById.get(item.skillIds[0]) ?? item.skillIds[0]}</span>
+	                          ) : null}
+	                        </button>
+	                      )
+	                    }}
+	                  />
                 </div>
               ) : (
-                emptyPanel('Select a workflow block', 'The selected block agent plan will appear here.')
+	                emptyPanel('选择一个工作流 Block', '选中 Block 后会显示对应的 Agent 计划。')
               )}
             </section>
 
             <section className="stack-panel">
               <div className="stack-panel-header">
                 <div>
-                  <span>Level 2</span>
-                  <h4>Step Detail</h4>
+	                  <span>层级 2</span>
+	                  <h4>步骤细节</h4>
                 </div>
-                {selectedStep ? <small>{selectedStep.instructions.length} instructions</small> : <small>empty</small>}
+	                {selectedStep ? <small>{selectedStep.instructions.length} 条指令</small> : <small>空</small>}
               </div>
               {selectedStep ? (
                 <div className="step-detail-layout">
                   <div className="detail-copy">
                     <strong>{selectedStep.title}</strong>
                     <p>{selectedStep.instruction}</p>
-                    <div className="detail-grid">
-                      <div>
-                        <span>Adapter</span>
-                        <strong>{selectedStep.adapter}</strong>
-                      </div>
-                      <div>
-                        <span>Output</span>
-                        <strong>{selectedStep.expectedOutput}</strong>
-                      </div>
-                      <div>
-                        <span>Skill</span>
-                        <strong>
-                          {selectedStep.skillIds?.[0] ? selectedSkillNameById.get(selectedStep.skillIds[0]) ?? selectedStep.skillIds[0] : 'Unassigned'}
-                        </strong>
-                      </div>
-                    </div>
-                  </div>
+	                    <div className="detail-grid">
+	                      <div>
+	                        <span>适配器</span>
+	                        <strong>{selectedStep.adapter}</strong>
+	                      </div>
+	                      <div>
+	                        <span>输出</span>
+	                        <strong>{selectedStep.expectedOutput}</strong>
+	                      </div>
+	                      <div>
+	                        <span>技能</span>
+	                        <strong>
+	                          {selectedStep.skillIds?.[0] ? selectedSkillNameById.get(selectedStep.skillIds[0]) ?? selectedStep.skillIds[0] : '未分配'}
+	                        </strong>
+	                      </div>
+	                    </div>
+	                    {selectedEffectiveStepProgress ? (
+	                      <div className="step-live-status">
+	                        <div className="progress-meta">
+	                          <span>{selectedEffectiveStepProgress.title}</span>
+	                          <strong>{selectedEffectiveStepProgress.progressPct}%</strong>
+	                        </div>
+	                        <span className="progress-track">
+	                          <span style={{ width: `${selectedEffectiveStepProgress.progressPct}%` }} />
+	                        </span>
+	                        <p>{selectedEffectiveStepProgress.message}</p>
+	                        {selectedEffectiveStepProgress.detail ? <small>{selectedEffectiveStepProgress.detail}</small> : null}
+	                      </div>
+	                    ) : null}
+	                  </div>
                   <FlowRows
                     items={selectedStep.instructions}
                     columns={Math.min(flowColumns, 3)}
@@ -1031,17 +1215,17 @@ export function App() {
                   />
                 </div>
               ) : (
-                emptyPanel('Select a plan step', 'Instruction, params, checks, and failure modes will appear here.')
+	                emptyPanel('选择一个计划步骤', '这里会显示指令、参数、检查项和失败模式。')
               )}
             </section>
 
             <section className="stack-panel">
                 <div className="stack-panel-header">
                   <div>
-                    <span>Level 3</span>
-                    <h4>Instruction / Action Trace</h4>
+	                    <span>层级 3</span>
+	                    <h4>指令 / 动作轨迹</h4>
                   </div>
-                {selectedInstruction ? <small>{selectedInstruction.skillName ?? selectedInstruction.adapter}</small> : <small>empty</small>}
+	                {selectedInstruction ? <small>{selectedInstruction.skillName ?? selectedInstruction.adapter}</small> : <small>空</small>}
               </div>
               {selectedInstruction ? (
                 <div className="trace-layout">
@@ -1065,7 +1249,7 @@ export function App() {
                         id: 'params',
                         node: (
                           <article className="flow-card trace-flow-card">
-                            <strong>Params Used</strong>
+	                            <strong>使用参数</strong>
                             {selectedInstruction.paramsUsed.map((item) => (
                               <small key={item}>{item}</small>
                             ))}
@@ -1076,7 +1260,7 @@ export function App() {
                         id: 'checks',
                         node: (
                           <article className="flow-card trace-flow-card">
-                            <strong>Checks</strong>
+	                            <strong>检查项</strong>
                             {selectedInstruction.checks.map((item) => (
                               <small key={item}>{item}</small>
                             ))}
@@ -1087,7 +1271,7 @@ export function App() {
                         id: 'failure-modes',
                         node: (
                           <article className="flow-card trace-flow-card">
-                            <strong>Failure Modes</strong>
+	                            <strong>失败模式</strong>
                             {selectedInstruction.failureModes.map((item) => (
                               <small key={item}>{item}</small>
                             ))}
@@ -1098,8 +1282,8 @@ export function App() {
                         id: 'action-trace',
                         node: (
                           <article className="flow-card trace-flow-card">
-                            <strong>Action Trace</strong>
-                            {instructionEvents.length === 0 ? <small>No action trace yet. Run the workflow to collect events.</small> : null}
+	                            <strong>动作轨迹</strong>
+	                            {instructionEvents.length === 0 ? <small>还没有动作轨迹。运行工作流后会收集事件。</small> : null}
                             {instructionEvents.map((event) => (
                               <span key={event.id} className={clsx('trace-chip', event.kind)}>
                                 {formatEventKind(event.kind)}: {event.message}
@@ -1116,7 +1300,7 @@ export function App() {
                   />
                 </div>
               ) : (
-                emptyPanel('Select an instruction', 'Command templates, adapter calls, logs, metrics, and artifacts will appear here.')
+	                emptyPanel('选择一条指令', '这里会显示命令模板、适配器调用、日志、指标和产物。')
               )}
             </section>
           </div>
@@ -1125,21 +1309,21 @@ export function App() {
         <section className="feedback-shell compact-feedback">
           <div className="feedback-summary">
             <div>
-              <span className="eyebrow">live execution</span>
-              <h3>{currentBlock ? currentBlock.label ?? currentBlock.id : currentRun?.status === 'complete' ? 'Workflow complete' : 'Waiting for workflow'}</h3>
+	              <span className="eyebrow">实时执行</span>
+	              <h3>{currentBlock ? currentBlock.label ?? currentBlock.id : currentRun?.status === 'complete' ? '工作流完成' : '等待工作流'}</h3>
               <p>{latestError ? latestError.detail : activePlanner.risks[0]}</p>
             </div>
             <div className="metric-strip">
               <div>
-                <span>complete</span>
+	                <span>完成</span>
                 <strong>{completedCount}</strong>
               </div>
               <div>
-                <span>errors</span>
+	                <span>错误</span>
                 <strong>{errorCount}</strong>
               </div>
               <div>
-                <span>events</span>
+	                <span>事件</span>
                 <strong>{events.length}</strong>
               </div>
             </div>
@@ -1149,7 +1333,7 @@ export function App() {
             {events.length === 0 ? (
               <div className="empty-log">
                 <Activity size={18} />
-                <span>Workflow event stream idle</span>
+	                <span>事件流空闲</span>
               </div>
             ) : (
               events.map((eventItem) => (
@@ -1160,13 +1344,19 @@ export function App() {
                   </div>
                   <div>
                     <strong>
-                      {eventItem.stage} / attempt {eventItem.attempt}
+	                      {eventItem.stage} / 第 {eventItem.attempt} 次
                     </strong>
-                    <p>{eventItem.message}</p>
-                    <small>{eventItem.detail}</small>
-                    {eventItem.diff ? <code>{eventItem.diff}</code> : null}
-                  </div>
-                </article>
+	                    <p>{eventItem.message}</p>
+	                    <small>{eventItem.detail}</small>
+	                    {eventItem.diff ? <code>{eventItem.diff}</code> : null}
+	                    {eventItem.trace ? (
+	                      <details className="event-trace-details">
+		                        <summary>{eventItem.trace.agent} prompt</summary>
+	                        <pre>{eventItem.trace.messages.map((promptMessage) => `${promptMessage.role}: ${promptMessage.content}`).join('\n\n')}</pre>
+	                      </details>
+	                    ) : null}
+	                  </div>
+	                </article>
               ))
             )}
           </div>
@@ -1177,19 +1367,23 @@ export function App() {
         <div className="tabbar">
           <button className={clsx(inspectorTab === 'context' && 'is-active')} type="button" onClick={() => setInspectorTab('context')}>
             <SlidersHorizontal size={15} />
-            <span>Context</span>
+	            <span>上下文</span>
           </button>
           <button className={clsx(inspectorTab === 'directive' && 'is-active')} type="button" onClick={() => setInspectorTab('directive')}>
             <MessageSquare size={15} />
-            <span>Directive</span>
+	            <span>指令</span>
           </button>
           <button className={clsx(inspectorTab === 'api' && 'is-active')} type="button" onClick={() => setInspectorTab('api')}>
             <Cable size={15} />
             <span>API</span>
           </button>
-          <button className={clsx(inspectorTab === 'tests' && 'is-active')} type="button" onClick={() => setInspectorTab('tests')}>
+          <button className={clsx(inspectorTab === 'debug' && 'is-active')} type="button" onClick={() => setInspectorTab('debug')}>
             <Bug size={15} />
-            <span>Tests</span>
+	            <span>调试</span>
+          </button>
+          <button className={clsx(inspectorTab === 'tests' && 'is-active')} type="button" onClick={() => setInspectorTab('tests')}>
+            <FlaskConical size={15} />
+	            <span>测试</span>
           </button>
         </div>
 
@@ -1198,9 +1392,9 @@ export function App() {
             <section className="selected-stage">
               <div className="section-title">
                 <Settings2 size={15} />
-                <span>{selectedBlockData?.label ?? 'No block selected'}</span>
+	                <span>{selectedBlockData?.label ?? '未选择 Block'}</span>
               </div>
-              <p>{selectedBlockData?.description ?? 'Select a workflow block in Level 0 to inspect its contract and local agent plan.'}</p>
+	              <p>{selectedBlockData?.description ?? '在层级 0 选择一个工作流 Block，查看它的契约和本地 Agent 计划。'}</p>
               {selectedBlockData ? (
                 <>
                   <div className="preset-row">
@@ -1210,13 +1404,13 @@ export function App() {
                   </div>
                   <div className="io-grid">
                     <div>
-                      <strong>Inputs</strong>
+	                      <strong>输入</strong>
                       {selectedBlockData.inputs.map((item) => (
                         <small key={item}>{item}</small>
                       ))}
                     </div>
                     <div>
-                      <strong>Outputs</strong>
+	                      <strong>输出</strong>
                       {selectedBlockData.outputs.map((item) => (
                         <small key={item}>{item}</small>
                       ))}
@@ -1244,54 +1438,54 @@ export function App() {
             {selectedLoop ? (
               <section className="config-section loop-config-section">
                 <div className="section-heading">
-                  <h4>Loop Policy</h4>
+	                  <h4>循环策略</h4>
                   <p>{selectedLoop.label}</p>
                 </div>
                 <div className="loop-policy-detail">
                   <div>
-                    <span>Type</span>
+	                    <span>类型</span>
                     <strong>{loopTypeLabels[selectedLoop.type]}</strong>
                   </div>
                   <div>
-                    <span>Max Iterations</span>
+	                    <span>最大轮数</span>
                     <strong>{selectedLoop.maxIterations}</strong>
                   </div>
                   <div>
-                    <span>Entry</span>
+	                    <span>入口</span>
                     <strong>{blockById.get(selectedLoop.entryBlockId)?.label ?? selectedLoop.entryBlockId}</strong>
                   </div>
                   <div>
-                    <span>Exit</span>
+	                    <span>出口</span>
                     <strong>{blockById.get(selectedLoop.exitBlockId)?.label ?? selectedLoop.exitBlockId}</strong>
                   </div>
                 </div>
                 <div className="loop-rules">
                   <div>
-                    <strong>Exit Criteria</strong>
+	                    <strong>退出条件</strong>
                     <small>{selectedLoop.exitCriteria}</small>
                   </div>
                   <div>
-                    <strong>Failure Criteria</strong>
+	                    <strong>失败条件</strong>
                     <small>{selectedLoop.failureCriteria}</small>
                   </div>
                   <div>
-                    <strong>Variation Strategy</strong>
+	                    <strong>变体策略</strong>
                     <small>{selectedLoop.variationStrategy}</small>
                   </div>
                   <div>
-                    <strong>Rollback Policy</strong>
+	                    <strong>回滚策略</strong>
                     <small>{selectedLoop.rollbackPolicy}</small>
                   </div>
                 </div>
                 <div className="loop-param-columns">
                   <div>
-                    <strong>Agent Can Change</strong>
+	                    <strong>Agent 可修改</strong>
                     {selectedLoop.agentEditableParams.map((item) => (
                       <small key={item}>{item}</small>
                     ))}
                   </div>
                   <div>
-                    <strong>Frozen Params</strong>
+	                    <strong>冻结参数</strong>
                     {selectedLoop.frozenParams.map((item) => (
                       <small key={item}>{item}</small>
                     ))}
@@ -1303,8 +1497,8 @@ export function App() {
             {selectedPlan ? (
               <section className="config-section">
                 <div className="section-heading">
-                  <h4>Agent-managed Decisions</h4>
-                  <p>These are selected by the block agent unless a scoped directive changes the local plan.</p>
+	                  <h4>Agent 管理的决策</h4>
+	                  <p>这些值由 Block Agent 选择，除非作用域指令修改本地计划。</p>
                 </div>
                 <div className="decision-list">
                   {selectedPlan.managedParams.map((param) => (
@@ -1321,8 +1515,8 @@ export function App() {
             {selectedPlan ? (
               <section className="config-section">
                 <div className="section-heading">
-                  <h4>Failure Plan</h4>
-                  <p>Local repair routes available for this block.</p>
+	                  <h4>失败处理计划</h4>
+	                  <p>当前 Block 可用的本地修复路径。</p>
                 </div>
                 <div className="failure-list">
                   {selectedPlan.failurePlan.map((item) => (
@@ -1334,11 +1528,11 @@ export function App() {
 
             <section className="config-section">
               <div className="section-heading">
-                <h4>Connected Logic</h4>
-                <p>Semantic edges are still preserved as runbook control logic.</p>
+	                <h4>连接逻辑</h4>
+	                <p>语义边会作为 runbook 控制逻辑保留。</p>
               </div>
               <div className="edge-editor-list">
-                {connectedEdges.length === 0 ? <small>No connected edges for the current selection.</small> : null}
+	                {connectedEdges.length === 0 ? <small>当前选择没有连接边。</small> : null}
                 {connectedEdges.map((edge) => (
                   <div className="edge-editor readonly-edge" key={edge.id}>
                     <div>
@@ -1427,6 +1621,79 @@ export function App() {
                   <p>{contract.description}</p>
                   <small>request: {contract.request}</small>
                   <small>response: {contract.response}</small>
+                </article>
+              ))}
+            </div>
+          </div>
+        ) : null}
+
+        {inspectorTab === 'debug' ? (
+          <div className="inspector-scroll debug-scroll">
+            <section className="api-intro">
+              <h4>Agent Prompt Trace</h4>
+              <p>
+                {activeBlockId ? `${visibleDebugTraces.length} trace records for ${blockById.get(activeBlockId)?.label ?? activeBlockId}.` : `${visibleDebugTraces.length} trace records across planner, block agents, worker, critic, repair, and reporter calls.`}
+              </p>
+            </section>
+            <div className="debug-trace-list">
+              {visibleDebugTraces.length === 0 ? <small>No agent prompt trace yet. Generate or run a workflow to collect prompts.</small> : null}
+              {visibleDebugTraces.map((trace, index) => (
+                <article key={`${trace.id}-${trace.phase}-${index}`} className={clsx('debug-trace-item', trace.phase)}>
+                  <header>
+                    <div>
+                      <strong>{trace.agent}</strong>
+                      <small>{trace.task}</small>
+                    </div>
+                    <span>{trace.phase}</span>
+                  </header>
+                  <div className="debug-meta-grid">
+                    <div>
+                      <span>Provider</span>
+                      <strong>{trace.provider ?? 'unknown'}</strong>
+                    </div>
+                    <div>
+                      <span>Model</span>
+                      <strong>{trace.model ?? 'disabled'}</strong>
+                    </div>
+                    <div>
+                      <span>Stage</span>
+                      <strong>{trace.stage ?? trace.stageId ?? 'plan'}</strong>
+                    </div>
+                    <div>
+                      <span>Status</span>
+                      <strong>{trace.status ?? trace.phase}</strong>
+                    </div>
+                  </div>
+                  {trace.reason ? <p>{trace.reason}</p> : null}
+                  {trace.error ? <p className="trace-error-copy">{trace.error}</p> : null}
+                  <div className="prompt-message-list">
+                    {trace.messages.map((promptMessage, messageIndex) => (
+                      <div key={`${trace.id}-${promptMessage.role}-${messageIndex}`} className="prompt-message">
+                        <span>{promptMessage.role}</span>
+                        <pre>{promptMessage.content}</pre>
+                      </div>
+                    ))}
+                  </div>
+                  <details>
+                    <summary>Payload</summary>
+                    <pre>{formatTraceValue(trace.payload)}</pre>
+                  </details>
+                  <details>
+                    <summary>Schema Hint</summary>
+                    <pre>{formatTraceValue(trace.schemaHint)}</pre>
+                  </details>
+                  {trace.rawResponse ? (
+                    <details>
+                      <summary>Raw Response</summary>
+                      <pre>{trace.rawResponse}</pre>
+                    </details>
+                  ) : null}
+                  {trace.parsedResponse !== undefined ? (
+                    <details>
+                      <summary>Parsed Response</summary>
+                      <pre>{formatTraceValue(trace.parsedResponse)}</pre>
+                    </details>
+                  ) : null}
                 </article>
               ))}
             </div>

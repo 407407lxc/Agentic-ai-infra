@@ -5,6 +5,7 @@ from uuid import uuid4
 
 from .block_runtime import BlockLocalAgentRuntime
 from .event_bus import EventBus
+from .llm_provider import agent_prompt_trace_sink
 from .loop_controller import LoopPolicyController
 from .models import (
     ArtifactRef,
@@ -153,7 +154,8 @@ class GlobalWorkflowOrchestrator:
         loop_context = LoopContext(loopId=policy.id if policy else "manual-retry", attempt=attempt, maxIterations=policy.maxIterations if policy else attempt)
         diff = retry_strategy or run.graph.retryStrategy
         self.event_bus.publish(run_id, block.id, self._label(block), "retry", attempt, "Manual retry requested", diff, loop_id=loop_context.loopId, diff=diff, metrics={"attempt": attempt})
-        result = self.block_runtime.execute(self._block_input(run, block, loop_context), run.planner.title)
+        with agent_prompt_trace_sink(self._agent_trace_sink(run, block, attempt)):
+            result = self._execute_runtime_with_progress(run, block, attempt, self._block_input(run, block, loop_context))
         self._commit_result(run, block, result, attempt)
         if result.status == "error":
             error = self._first_error(block, result, attempt)
@@ -191,7 +193,8 @@ class GlobalWorkflowOrchestrator:
         if block.type == "human-approval":
             self.event_bus.publish(run.run_id, block.id, stage, "api", attempt, "Human approval gate recorded", "Runtime policy marks this gate as human-owned; external side effects remain approval-gated.", metrics={"requiresApproval": 1})
 
-        result = self.block_runtime.execute(self._block_input(run, block), run.planner.title)
+        with agent_prompt_trace_sink(self._agent_trace_sink(run, block, attempt)):
+            result = self._execute_runtime_with_progress(run, block, attempt, self._block_input(run, block))
         loop_id: str | None = None
         previous_diffs: list[str] = []
 
@@ -213,12 +216,14 @@ class GlobalWorkflowOrchestrator:
             diff = self._patch_diff(result.patches)
             if diff:
                 previous_diffs.append(diff)
+            self._apply_retry_patches(block, result.patches)
             loop_context = self.loop_controller.next_context(run.state, policy, previous_diffs)
             loop_id = policy.id
             self.event_bus.publish(run.run_id, block.id, stage, "retry", loop_context.attempt, "Retry accepted with workflow diff", run.graph.retryStrategy, loop_id=policy.id, diff=diff, metrics={"retryBudgetLeft": policy.maxIterations - loop_context.attempt, "attempt": loop_context.attempt})
             attempt = loop_context.attempt
             self._set_runtime(run, block.id, "running", attempt, f"{stage} retry attempt {attempt} started")
-            result = self.block_runtime.execute(self._block_input(run, block, loop_context), run.planner.title)
+            with agent_prompt_trace_sink(self._agent_trace_sink(run, block, attempt)):
+                result = self._execute_runtime_with_progress(run, block, attempt, self._block_input(run, block, loop_context))
 
         self._commit_result(run, block, result, attempt)
         self._publish_metric_if_needed(run, block, attempt, result.metrics, loop_id)
@@ -245,6 +250,16 @@ class GlobalWorkflowOrchestrator:
             loopContext=loop_context,
         )
 
+    def _execute_runtime_with_progress(self, run: RunRecord, block: WorkflowBlockSpec, attempt: int, input_: BlockInput):
+        setter = getattr(self.block_runtime, "set_progress_callback", None)
+        if callable(setter):
+            setter(self._step_progress_sink(run, block, attempt))
+        try:
+            return self.block_runtime.execute(input_, run.planner.title)
+        finally:
+            if callable(setter):
+                setter(None)
+
     def _commit_result(self, run: RunRecord, block: WorkflowBlockSpec, result, attempt: int) -> None:
         run.state.outputsByBlock[block.id] = result.outputs
         run.artifacts.extend(result.artifacts)
@@ -264,6 +279,53 @@ class GlobalWorkflowOrchestrator:
 
     def _set_runtime(self, run: RunRecord, block_id: str, status: str, attempt: int, message: str) -> None:
         run.state.blockRuntime[block_id] = StageRuntime(status=status, attempt=attempt, lastMessage=message)
+
+    def _agent_trace_sink(self, run: RunRecord, block: WorkflowBlockSpec, attempt: int):
+        stage = self._label(block)
+
+        def sink(trace: dict) -> None:
+            agent = str(trace.get("agent") or "agent")
+            phase = str(trace.get("phase") or "trace")
+            task = str(trace.get("task") or "")
+            status = str(trace.get("status") or phase)
+            self.event_bus.publish(
+                run.run_id,
+                block.id,
+                stage,
+                "agent-prompt",
+                attempt,
+                f"{agent} {phase}",
+                task or f"{agent} prompt trace",
+                metrics={"agentPromptTrace": 1, "status": status},
+                trace=trace,
+            )
+
+        return sink
+
+    def _step_progress_sink(self, run: RunRecord, block: WorkflowBlockSpec, attempt: int):
+        stage = self._label(block)
+
+        def sink(progress: dict) -> None:
+            kind = str(progress.get("kind") or "step-progress")
+            if kind not in {"step-start", "step-progress", "step-complete"}:
+                kind = "step-progress"
+            metrics = progress.get("metrics") if isinstance(progress.get("metrics"), dict) else {}
+            message = str(progress.get("message") or metrics.get("stepTitle") or "子步骤进度更新")
+            detail = str(progress.get("detail") or "")
+            self.event_bus.publish(
+                run.run_id,
+                block.id,
+                stage,
+                kind,  # type: ignore[arg-type]
+                attempt,
+                message,
+                detail,
+                metrics={key: value for key, value in metrics.items() if isinstance(value, (str, int, float))},
+            )
+            if isinstance(metrics.get("progressPct"), (int, float)):
+                self._set_runtime(run, block.id, "running", attempt, message)
+
+        return sink
 
     def _first_error(self, block: WorkflowBlockSpec, result, attempt: int) -> ErrorTrace:
         if result.errors:
@@ -312,6 +374,14 @@ class GlobalWorkflowOrchestrator:
 
     def _patch_diff(self, patches: list[PlanPatch]) -> str:
         return "; ".join(f"{patch.targetId}: {patch.before} -> {patch.after}" for patch in patches)
+
+    def _apply_retry_patches(self, block: WorkflowBlockSpec, patches: list[PlanPatch]) -> None:
+        for patch in patches:
+            if patch.scope != "block" or patch.operation != "update" or patch.targetId != block.id:
+                continue
+            if not isinstance(patch.after, dict):
+                continue
+            block.params = {**(block.params or {}), **patch.after}
 
     def _latest_error_block(self, run_id: str) -> str | None:
         for event in reversed(self.event_bus.list(run_id)):

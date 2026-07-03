@@ -258,14 +258,12 @@ pnpm build
 
 ## 安全边界
 
-当前系统的安全设计：
+当前系统的运行边界：
 
-- 模型调用只返回结构化 JSON，不直接执行工具。
-- `shell/python/kubernetes` adapter 都是高风险边界。
-- 外部副作用必须标记 `requiresApproval`。
-- autonomous local deployment 是固定 allowlisted runbook，不执行任意 LLM 生成命令。
-- retrieval 是只读网络访问。
-- Qwen3-4B 真实部署必须走 workflow graph，不绕过 orchestrator。
+- 模型调用返回结构化 JSON，后端 runtime 负责落地执行。
+- `autonomous-local-deploy` 直接执行本地 runbook：conda、依赖安装、模型下载或复用、vLLM、health、inference、benchmark、优化循环。
+- retrieval 负责在线资料检索和 workflow memory。
+- Qwen3-4B 真实部署走 workflow graph，由 orchestrator 调度 block-local runtime。
 
 ## 当前已知限制
 

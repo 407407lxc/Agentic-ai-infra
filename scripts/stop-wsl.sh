@@ -14,7 +14,6 @@ for file in "$PROJECT_DIR/logs/backend-wsl.pid" "$PROJECT_DIR/logs/frontend-wsl.
 done
 
 pkill -f "uvicorn app.main:app --host 0.0.0.0 --port 8000" 2>/dev/null || true
-pkill -f "vite --host 0.0.0.0 --port 5173" 2>/dev/null || true
+pkill -f "vite.*--host 0.0.0.0 --port 5173" 2>/dev/null || true
 
 echo "Stopped WSL backend/frontend processes for $PROJECT_DIR"
-

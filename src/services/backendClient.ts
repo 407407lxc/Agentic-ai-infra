@@ -81,17 +81,27 @@ async function fetchJson<T>(path: string, init?: RequestInit): Promise<T> {
     },
   })
   if (!response.ok) {
-    throw new Error(`Backend request failed: ${response.status} ${response.statusText}`)
+    let detail = `${response.status} ${response.statusText}`
+    try {
+      const payload = (await response.clone().json()) as { detail?: unknown }
+      if (typeof payload.detail === 'string' && payload.detail.trim()) {
+        detail = payload.detail
+      }
+    } catch {
+      const text = await response.text().catch(() => '')
+      if (text.trim()) detail = text.trim()
+    }
+    throw new Error(`Backend request failed: ${detail}`)
   }
   return response.json() as Promise<T>
 }
 
 export async function planWorkflowWithBackend(prompt: string, branchId: string, forcedCaseId?: string): Promise<PlannerResult> {
-  const response = await fetchJson<{ planner: PlannerResult }>('/api/workflows/plan', {
+  const response = await fetchJson<{ planner: PlannerResult; agentTraces?: PlannerResult['agentTraces'] }>('/api/workflows/plan', {
     method: 'POST',
     body: JSON.stringify({ prompt, branchId, forcedCaseId }),
   })
-  return response.planner
+  return { ...response.planner, agentTraces: response.agentTraces ?? response.planner.agentTraces ?? [] }
 }
 
 export async function fetchBlockAgentPlan(workflowId: string, blockId: string): Promise<BlockAgentPlan> {
@@ -156,10 +166,21 @@ export async function createWorkflowRunWithBackend(request: WorkflowRunRequest):
   }
 }
 
+export async function fetchWorkflowRunSummary(runId: string): Promise<BackendRunSummary> {
+  const response = await fetchJson<BackendRunSummary>(`/api/workflows/runs/${encodeURIComponent(runId)}`)
+  return {
+    ...response,
+    id: response.id ?? response.runId ?? runId,
+    scenarioId: response.scenarioId ?? '',
+    status: response.status ?? 'running',
+    createdAt: response.createdAt ?? new Date().toISOString(),
+  }
+}
+
 export function subscribeToWorkflowRunEvents(
   runId: string,
   onEvent: (event: ExecutionEvent) => void,
-  onComplete: () => void,
+  onComplete: () => void | Promise<void>,
 ): { unsubscribe: () => void } {
   const socket = new WebSocket(`${wsBase()}/ws/workflows/runs/${runId}/events`)
   let closedByClient = false
@@ -168,7 +189,7 @@ export function subscribeToWorkflowRunEvents(
     onEvent(JSON.parse(message.data) as ExecutionEvent)
   }
   socket.onclose = () => {
-    if (!closedByClient) onComplete()
+    if (!closedByClient) void onComplete()
   }
 
   return {

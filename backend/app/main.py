@@ -9,7 +9,7 @@ from fastapi.responses import JSONResponse
 from .block_runtime import BlockLocalAgentRuntime
 from .directive_compiler import DirectiveCompilerAgent
 from .event_bus import EventBus
-from .llm_provider import AgentModelClient
+from .llm_provider import AgentModelClient, agent_prompt_trace_sink
 from .loop_controller import LoopPolicyController
 from .models import (
     AutonomousLocalRunRequest,
@@ -50,7 +50,7 @@ orchestrator = GlobalWorkflowOrchestrator(store, event_bus, block_runtime, loop_
 app = FastAPI(title="Agentic AI Infra Backend", version="0.1.0")
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://127.0.0.1:5173", "http://localhost:5173"],
+    allow_origin_regex=r"https?://.*",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -84,7 +84,18 @@ async def create_autonomous_local_run(request: AutonomousLocalRunRequest):
 
 @app.post("/api/workflows/plan")
 async def plan_workflow(request: PlanWorkflowRequest):
-    response = planner_agent.plan(request)
+    if not request.forcedCaseId and not agent_model.enabled:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                "Planner agent model is disabled. Set AGENT_MODEL_PROVIDER/AGENT_MODEL_BASE_URL/AGENT_MODEL_NAME "
+                "for free-form goal planning, or use forcedCaseId for deterministic demo cases."
+            ),
+        )
+    agent_traces: list[dict] = []
+    with agent_prompt_trace_sink(agent_traces.append):
+        response = planner_agent.plan(request)
+    response.agentTraces = agent_traces
     store.save_workflow(
         WorkflowRecord(
             workflow_id=response.workflowId,
@@ -144,6 +155,14 @@ async def retry_workflow_run(run_id: str, request: RetryRunRequest):
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     return {"runId": run_id, "blockId": block_id, "attempt": attempt, "accepted": True, "events": events}
+
+
+@app.get("/api/workflows/runs/{run_id}")
+async def get_workflow_run(run_id: str):
+    run = store.get_run(run_id)
+    if not run:
+        raise HTTPException(status_code=404, detail=f"Unknown run: {run_id}")
+    return orchestrator.run_response(run)
 
 
 @app.get("/api/workflows/runs/{run_id}/artifacts")
@@ -266,7 +285,10 @@ async def patch_loop(workflow_id: str, loop_id: str, request: PatchLoopRequest):
 @app.post("/api/workflows/{workflow_id}/directives/compile")
 async def compile_directive(workflow_id: str, request: DirectiveCompileRequest):
     record = _workflow_or_404(workflow_id)
-    response = directive_compiler.compile(workflow_id, record.graph, request)
+    agent_traces: list[dict] = []
+    with agent_prompt_trace_sink(agent_traces.append):
+        response = directive_compiler.compile(workflow_id, record.graph, request)
+    response.agentTraces = agent_traces
     if not request.dryRun:
         record.patches.extend(response.patches)
         record.revision = _next_revision(record.revision)

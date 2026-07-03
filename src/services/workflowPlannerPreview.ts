@@ -319,7 +319,6 @@ function qwen3AutonomousLocalGraph(): WorkflowGraph {
         maxModelLen: 2048,
         runtimePackages: 'vllm==0.11.0,huggingface_hub>=0.24.0,modelscope>=1.18.0',
         prompt: 'Return a compact JSON health response for this local Qwen3 deployment.',
-        dryRun: false,
         reuseExistingEnv: true,
         optimizationSteps: 3,
         benchmarkRequests: 3,

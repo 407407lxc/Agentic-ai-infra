@@ -35,6 +35,12 @@ PLANNER_CASES = {
         "intent": "Goal-prompt-driven local Qwen3-4B deployment where the global graph schedules a block-local autonomous deployment runtime.",
         "risk": "Model download, CUDA/vLLM compatibility, GPU memory, or network access can fail and require bounded retries.",
     },
+    "qwen2.5-0.5b-autonomous-local": {
+        "title": "Qwen2.5-0.5B Autonomous Local",
+        "prompt": "From zero, deploy Qwen2.5-0.5B-Instruct locally with vLLM, run inference, benchmark, and perform three optimization steps.",
+        "intent": "Goal-prompt-driven lightweight Qwen2.5-0.5B-Instruct deployment where the global graph schedules a block-local autonomous deployment runtime.",
+        "risk": "vLLM/CUDA compatibility, package resolution, network access, or model download can fail and require bounded retries.",
+    },
     "llamacpp-gguf-fallback": {
         "title": "GGUF Fallback",
         "prompt": "Run a Chinese chat model on CPU or very low VRAM using GGUF and llama.cpp.",
@@ -46,6 +52,12 @@ PLANNER_CASES = {
         "prompt": "Use TensorRT-LLM for high performance, but rollback if quantization hurts quality.",
         "intent": "TensorRT-LLM engine build with quantization regression checks and rollback policy.",
         "risk": "Engine build and quantization can pass performance tests while failing quality regression.",
+    },
+    "terminal-bench-harbor": {
+        "title": "Terminal-Bench Harbor Task",
+        "prompt": "Solve a Terminal-Bench task inside a Harbor sandbox.",
+        "intent": "Run a Terminal-Bench instruction through the formal workflow graph while block-local runtime owns sandbox command execution.",
+        "risk": "Wrong sandbox command choices can fail verifier tests; retries must remain scoped to the block-local solve harness.",
     },
 }
 
@@ -85,7 +97,7 @@ WORKFLOW_BLOCK_DEFINITIONS: dict[str, WorkflowBlockDefinition] = {
         _definition("quantize-optimize", "Quantize & Optimize", "optimization", "Apply memory and latency optimizations.", "python", ["validated checkpoint", "capacity estimate"], ["optimized model artifact", "optimization diff"], {"quantization": "AWQ int4", "kvCache": "PagedAttention", "maxModelLength": 32768}),
         _definition("runtime-selector", "Runtime Selector", "runtime", "Select inference framework and serving mode.", "internal", ["optimized model artifact", "constraint set"], ["runtime plan"], {"framework": "vLLM", "servingMode": "OpenAI-compatible HTTP", "tensorParallel": 1}),
         _definition("service-deploy", "Service Deploy", "deploy", "Deploy runtime as local process, container, Kubernetes service, or KServe endpoint.", "kubernetes", ["runtime plan"], ["serving endpoint"], {"target": "Docker", "port": 8000, "replicas": 1}),
-        _definition("autonomous-local-deploy", "Autonomous Local Deploy", "deploy", "Run a constrained block-local agent runtime that creates a conda env, installs vLLM, downloads the model, launches a local endpoint, verifies inference, benchmarks, and optimizes.", "python", ["retrieval memory", "hardware report", "model candidate"], ["serving endpoint", "deployment run log", "optimization report"], {"modelId": "Qwen/Qwen3-4B", "modelSource": "modelscope", "localModelPath": "", "envName": "qwen3-4b-vllm-agent", "isolateEnvPerRun": True, "pythonVersion": "3.11", "port": 8013, "maxModelLen": 2048, "runtimePackages": "vllm==0.11.0,huggingface_hub>=0.24.0,modelscope>=1.18.0", "prompt": "Return a compact JSON health response for this local Qwen3 deployment.", "dryRun": False, "reuseExistingEnv": True, "optimizationSteps": 3, "benchmarkRequests": 3}),
+        _definition("autonomous-local-deploy", "Autonomous Local Deploy", "deploy", "Run a block-local agent runtime that creates a conda env, installs vLLM, downloads the model, launches a local endpoint, verifies inference, benchmarks, and optimizes.", "python", ["retrieval memory", "hardware report", "model candidate"], ["serving endpoint", "deployment run log", "optimization report"], {"modelId": "Qwen/Qwen3-4B", "modelSource": "modelscope", "localModelPath": "", "envName": "qwen3-4b-vllm-agent", "isolateEnvPerRun": True, "pythonVersion": "3.11", "port": 8013, "maxModelLen": 2048, "runtimePackages": "vllm==0.11.0,huggingface_hub>=0.24.0,modelscope>=1.18.0", "prompt": "Return a compact JSON health response for this local Qwen3 deployment.", "reuseExistingEnv": True, "optimizationSteps": 3, "benchmarkRequests": 3}),
         _definition("health-check", "Health Check", "validation", "Check readiness, model load, endpoint reachability, and OpenAI schema.", "rest", ["serving endpoint"], ["healthy endpoint"], {"endpoint": "http://127.0.0.1:8000/v1/models", "timeoutSec": 120}),
         _definition("inference-call", "Inference Call", "inference", "Run a representative inference request.", "rest", ["healthy endpoint", "test prompt set"], ["model response", "token usage"], {"prompt": "Explain KV cache briefly.", "temperature": 0.3, "maxTokens": 512, "stream": True}),
         _definition("smoke-test", "Smoke Test", "test", "Run minimum viable prompts.", "rest", ["model response"], ["smoke result"], {"cases": 6, "passRate": 1}),
@@ -96,6 +108,9 @@ WORKFLOW_BLOCK_DEFINITIONS: dict[str, WorkflowBlockDefinition] = {
         _definition("optimize-loop", "Optimize Loop", "control", "Patch parameters, retry stages, compare candidates, or rollback.", "internal", ["error trace", "scorecards"], ["config diff", "next trial plan"], {"loops": 4, "strategy": "critic-guided retry", "retryBudget": 3}),
         _definition("rollback-policy", "Rollback Policy", "control", "Rollback runtime, quantization, engine, prompt, or deployment on regression.", "internal", ["quality gate", "config diff"], ["rollback decision"], {"policy": "auto rollback", "guardrail": "quality regression"}),
         _definition("human-approval", "Human Approval", "control", "Pause for license, cost, destructive action, external API, or production approval.", "internal", ["risk decision"], ["approval decision"], {"reason": "license risk", "required": True}),
+        _definition("tbench-task-intake", "T-Bench Task Intake", "intent", "Normalize a Terminal-Bench instruction into a typed task manifest.", "internal", ["terminal-bench instruction"], ["task manifest"], {"source": "harbor", "benchmark": "terminal-bench"}),
+        _definition("tbench-sandbox-probe", "T-Bench Sandbox Probe", "environment", "Inspect the Harbor sandbox workspace without touching the host.", "shell", ["task manifest"], ["sandbox report"], {"maxDepth": 3, "maxFiles": 200}),
+        _definition("tbench-agent-solve", "T-Bench Agent Solve", "execution", "Run the block-local planner, worker, verifier, and repair loop against a Harbor sandbox.", "shell", ["task manifest", "sandbox report"], ["command transcript", "candidate solution", "verification result"], {"maxCommands": 8, "commandTimeoutSec": 120, "verifyCommand": ""}),
         _definition("final-report", "Final Report", "artifact", "Emit deployment plan, metrics, artifacts, config diffs, and replay bundle.", "rest", ["best candidate", "scorecards", "approval decision"], ["run report", "artifact manifest"], {"artifactStore": "local folder", "includeReplay": True}),
     ]
 }
@@ -233,7 +248,6 @@ def _qwen3_autonomous_graph() -> WorkflowGraph:
                 "maxModelLen": 2048,
                 "runtimePackages": "vllm==0.11.0,huggingface_hub>=0.24.0,modelscope>=1.18.0",
                 "prompt": "Return a compact JSON health response for this local Qwen3 deployment.",
-                "dryRun": False,
                 "reuseExistingEnv": True,
                 "optimizationSteps": 3,
                 "benchmarkRequests": 3,
@@ -262,7 +276,7 @@ def _qwen3_autonomous_graph() -> WorkflowGraph:
             maxIterations=3,
             exitCriteria="The local vLLM endpoint answers /v1/models, completes smoke inference, and records three optimization candidates.",
             failureCriteria="The deployment runtime still fails after retrying safer local settings.",
-            agentEditableParams=["modelSource", "localModelPath", "runtimePackages", "maxModelLen", "port", "optimizationSteps", "benchmarkRequests"],
+            agentEditableParams=["modelSource", "localModelPath", "runtimePackages", "maxModelLen", "gpuMemoryUtilization", "port", "optimizationSteps", "benchmarkRequests"],
             frozenParams=["modelId", "apiTarget"],
             variationStrategy="Use retrieval memory and failure traces to switch mirror/source, lower max model length, or reduce benchmark pressure.",
             rollbackPolicy="Keep the latest complete run artifact; otherwise emit the failed run logs for manual inspection.",
@@ -277,6 +291,40 @@ def _qwen3_autonomous_graph() -> WorkflowGraph:
         retryStrategy="Retry the autonomous local deployment block with safer maxModelLen, mirror/source, or package choices while preserving the Qwen3-4B goal.",
         expectedOutcome="A locally served Qwen3-4B OpenAI-compatible endpoint, smoke inference response, benchmark metrics, and three optimization records.",
     )
+
+
+def _qwen25_autonomous_graph() -> WorkflowGraph:
+    graph = _qwen3_autonomous_graph()
+    for block_item in graph.blocks:
+        if block_item.id == "docs-retrieval":
+            block_item.params = {
+                **(block_item.params or {}),
+                "query": "vLLM 0.11.0 Qwen2.5-0.5B-Instruct installation CUDA PyTorch dependencies OpenAI server",
+            }
+        if block_item.id == "autonomous-local-deploy":
+            block_item.params = {
+                **(block_item.params or {}),
+                "modelId": "Qwen/Qwen2.5-0.5B-Instruct",
+                "modelSource": "modelscope",
+                "localModelPath": "",
+                "envName": "qwen25-05b-vllm-agent",
+                "port": 8014,
+                "maxModelLen": 2048,
+                "gpuMemoryUtilization": 0.75,
+                "runtimePackages": "vllm==0.11.0,transformers<5,huggingface_hub>=0.24.0,modelscope>=1.18.0",
+                "prompt": "Return a compact JSON health response for this local Qwen2.5 deployment.",
+                "optimizationSteps": 3,
+                "benchmarkRequests": 3,
+            }
+    for loop_item in graph.loops:
+        if loop_item.id == "qwen3-local-deploy-retry-loop":
+            loop_item.id = "qwen25-local-deploy-retry-loop"
+            loop_item.label = "Qwen2.5 local deploy repair loop"
+            loop_item.exitCriteria = "The local vLLM endpoint answers /v1/models, completes smoke inference for Qwen2.5-0.5B-Instruct, and records three optimization candidates."
+            loop_item.failureCriteria = "The lightweight deployment runtime still fails after retrying safer local settings."
+    graph.retryStrategy = "Retry the autonomous local deployment block with safer maxModelLen, mirror/source, or package choices while preserving the Qwen2.5-0.5B-Instruct goal."
+    graph.expectedOutcome = "A locally served Qwen2.5-0.5B-Instruct OpenAI-compatible endpoint, smoke inference response, benchmark metrics, and three optimization records."
+    return graph
 
 
 def _gguf_graph() -> WorkflowGraph:
@@ -363,10 +411,56 @@ def _trt_graph() -> WorkflowGraph:
     return WorkflowGraph(blocks=blocks, edges=edges, loops=loops, failureBlockId="quality-eval", retryStrategy="Rollback int4 engine to fp16 or SmoothQuant int8, keep scheduler changes, rebuild engine, and rerun quality gate.", expectedOutcome="TensorRT-LLM performance path is accepted only after quality regression rollback.")
 
 
+def _tbench_graph() -> WorkflowGraph:
+    blocks = [
+        block("tbench-task-intake", "tbench-task-intake", 0, 90),
+        block("tbench-sandbox-probe", "tbench-sandbox-probe", 280, 90),
+        block("tbench-agent-solve", "tbench-agent-solve", 560, 90, {"maxCommands": 8, "commandTimeoutSec": 120}),
+        block("final-report", "final-report", 840, 90, {"artifactStore": "harbor trial logs", "includeReplay": True}),
+    ]
+    edges = [
+        edge("tbench-task-intake", "tbench-sandbox-probe", "normal", "task manifest"),
+        edge("tbench-sandbox-probe", "tbench-agent-solve", "normal", "workspace observation"),
+        edge("tbench-agent-solve", "tbench-agent-solve", "retry", "repair attempt", "candidate solution fails local verifier"),
+        edge("tbench-agent-solve", "final-report", "normal", "accepted candidate"),
+    ]
+    loops = [
+        _loop(
+            id="tbench-solve-repair-loop",
+            type="repair",
+            label="T-Bench solve repair loop",
+            scope="block",
+            entryBlockId="tbench-agent-solve",
+            exitBlockId="tbench-agent-solve",
+            includedBlockIds=["tbench-agent-solve"],
+            maxIterations=3,
+            exitCriteria="The candidate solution passes the in-sandbox verifier or defers cleanly to Harbor's official verifier when no local verifier is present.",
+            failureCriteria="The same verifier failure persists after three block-local repair attempts.",
+            agentEditableParams=["commands", "patches", "verifyCommand", "strategy"],
+            frozenParams=["benchmark", "sandboxBoundary", "taskInstruction"],
+            variationStrategy="Use prior command transcript and verifier errors to ask the block-local worker for a smaller repair command set.",
+            rollbackPolicy="Keep all command transcripts as artifacts; do not alter the host or global workflow topology.",
+            sourceEdgeIds=["tbench-agent-solve-tbench-agent-solve-retry"],
+        )
+    ]
+    return WorkflowGraph(
+        blocks=blocks,
+        edges=edges,
+        loops=loops,
+        failureBlockId="tbench-agent-solve",
+        retryStrategy="Read the previous Harbor sandbox transcript, patch only task workspace files, rerun verifier, and stop when the task passes.",
+        expectedOutcome="Terminal-Bench task is solved inside Harbor sandbox with command transcript and artifacts available to the frontend.",
+    )
+
+
 def select_case(prompt: str, forced_case_id: str | None = None) -> str:
     if forced_case_id in PLANNER_CASES:
         return forced_case_id
     normalized = prompt.lower()
+    if any(token in normalized for token in ["terminal-bench", "tbench", "t-bench", "harbor"]):
+        return "terminal-bench-harbor"
+    if any(token in normalized for token in ["qwen2.5", "qwen/qwen2.5", "qwen2.5-0.5b", "0.5b-instruct", "qwen2.5-0.5b-instruct"]):
+        return "qwen2.5-0.5b-autonomous-local"
     if any(token in normalized for token in ["qwen3", "qwen/qwen3", "qwen3-4b", "qwen 3", "from zero", "从零", "3 step", "3step", "三次", "三步"]):
         return "qwen3-4b-autonomous-local"
     if any(token in normalized for token in ["tensorrt", "trt", "\u56de\u6eda"]):
@@ -379,6 +473,10 @@ def select_case(prompt: str, forced_case_id: str | None = None) -> str:
 
 
 def graph_for_case(case_id: str) -> WorkflowGraph:
+    if case_id == "terminal-bench-harbor":
+        return _tbench_graph()
+    if case_id == "qwen2.5-0.5b-autonomous-local":
+        return _qwen25_autonomous_graph()
     if case_id == "qwen3-4b-autonomous-local":
         return _qwen3_autonomous_graph()
     if case_id == "vllm-throughput":
@@ -410,9 +508,13 @@ LOCAL_MODEL_HINTS = (
 )
 
 
-def _qwen3_default_local_model_path() -> str:
+VALID_AGENT_ENV_NAME = re.compile(r"^[A-Za-z0-9_.-]+$")
+
+
+def _default_local_model_path(model_id: str = "Qwen/Qwen3-4B") -> str:
     workspace = os.getenv("AGENT_EXECUTION_WORKSPACE", "/root/workspace/agentic-ai-infra/runs/autonomous-local").rstrip("/")
-    return f"{workspace}/models/Qwen--Qwen3-4B"
+    safe_name = model_id.replace("/", "--").replace(":", "-")
+    return f"{workspace}/models/{safe_name}"
 
 
 def _normalize_local_path(path: str) -> str:
@@ -424,7 +526,7 @@ def _normalize_local_path(path: str) -> str:
     return cleaned
 
 
-def _extract_local_model_path(prompt: str) -> str | None:
+def _extract_local_model_path(prompt: str, model_id: str = "Qwen/Qwen3-4B") -> str | None:
     normalized = prompt.lower()
     if not any(hint in normalized for hint in LOCAL_MODEL_HINTS):
         return None
@@ -438,7 +540,7 @@ def _extract_local_model_path(prompt: str) -> str | None:
         match = re.search(pattern, prompt, flags=re.IGNORECASE)
         if match:
             return _normalize_local_path(match.group(1))
-    return _qwen3_default_local_model_path()
+    return _default_local_model_path(model_id)
 
 
 def _apply_qwen3_local_model_override(graph: WorkflowGraph, local_model_path: str) -> None:
@@ -449,6 +551,84 @@ def _apply_qwen3_local_model_override(graph: WorkflowGraph, local_model_path: st
                 "modelSource": "local",
                 "localModelPath": local_model_path,
             }
+
+
+def _apply_autonomous_agent_directives(graph: WorkflowGraph, directives: dict | None) -> list[str]:
+    if not isinstance(directives, dict):
+        return []
+    autonomous = directives.get("autonomousLocal")
+    if not isinstance(autonomous, dict):
+        return []
+
+    allowed_keys = {
+        "modelId",
+        "modelSource",
+        "localModelPath",
+        "envName",
+        "isolateEnvPerRun",
+        "pythonVersion",
+        "port",
+        "maxModelLen",
+        "gpuMemoryUtilization",
+        "runtimePackages",
+        "prompt",
+        "reuseExistingEnv",
+        "optimizationSteps",
+        "benchmarkRequests",
+    }
+    applied: list[str] = []
+    for block in graph.blocks:
+        if block.id != "autonomous-local-deploy":
+            continue
+        params = dict(block.params or {})
+        for key in allowed_keys:
+            if key not in autonomous or autonomous[key] is None or autonomous[key] == "":
+                continue
+            value = autonomous[key]
+            if key == "envName":
+                env_name = str(value).strip()
+                if not VALID_AGENT_ENV_NAME.match(env_name):
+                    continue
+                params["envName"] = env_name
+                if "isolateEnvPerRun" not in autonomous:
+                    params["isolateEnvPerRun"] = False
+                applied.append(f"envName={env_name}")
+            elif key == "modelSource":
+                model_source = str(value).strip().lower()
+                if model_source in {"huggingface", "modelscope", "local"}:
+                    params["modelSource"] = model_source
+                    applied.append(f"modelSource={model_source}")
+            elif key in {"port", "maxModelLen", "optimizationSteps", "benchmarkRequests"}:
+                try:
+                    params[key] = int(value)
+                    applied.append(f"{key}={params[key]}")
+                except (TypeError, ValueError):
+                    continue
+            elif key == "gpuMemoryUtilization":
+                try:
+                    params[key] = float(value)
+                    applied.append(f"{key}={params[key]}")
+                except (TypeError, ValueError):
+                    continue
+            elif key in {"isolateEnvPerRun", "reuseExistingEnv"}:
+                if isinstance(value, str):
+                    params[key] = value.strip().lower() in {"1", "true", "yes", "on"}
+                else:
+                    params[key] = bool(value)
+                applied.append(f"{key}={params[key]}")
+            elif key == "localModelPath":
+                local_path = _normalize_local_path(str(value))
+                if local_path.startswith(("/root/workspace", "/mnt/c/Users/407407")):
+                    params["localModelPath"] = local_path
+                    applied.append(f"localModelPath={local_path}")
+            else:
+                params[key] = str(value)
+                applied.append(f"{key}={params[key]}")
+        if params.get("modelSource") == "local" and not str(params.get("localModelPath") or "").strip():
+            params["localModelPath"] = _default_local_model_path(str(params.get("modelId", "Qwen/Qwen3-4B")))
+            applied.append(f"localModelPath={params['localModelPath']}")
+        block.params = params
+    return applied
 
 
 def block_definition(type_: str) -> WorkflowBlockDefinition:
@@ -481,13 +661,17 @@ def edge_contracts(graph: WorkflowGraph) -> list[EdgeDataContract]:
     return contracts
 
 
-def build_planner_result(prompt: str, forced_case_id: str | None = None) -> PlannerResult:
-    case_id = select_case(prompt, forced_case_id)
+def build_planner_result(prompt: str, forced_case_id: str | None = None, agent_directives: dict | None = None) -> PlannerResult:
+    agent_case_id = agent_directives.get("caseId") if isinstance(agent_directives, dict) else None
+    case_id = forced_case_id if forced_case_id in PLANNER_CASES else str(agent_case_id) if agent_case_id in PLANNER_CASES else select_case(prompt)
     case = PLANNER_CASES[case_id]
     graph = graph_for_case(case_id)
-    local_model_path = _extract_local_model_path(prompt) if case_id == "qwen3-4b-autonomous-local" else None
+    autonomous_model_id = "Qwen/Qwen2.5-0.5B-Instruct" if case_id == "qwen2.5-0.5b-autonomous-local" else "Qwen/Qwen3-4B"
+    is_autonomous_case = case_id in {"qwen3-4b-autonomous-local", "qwen2.5-0.5b-autonomous-local"}
+    local_model_path = _extract_local_model_path(prompt, autonomous_model_id) if is_autonomous_case and not agent_directives else None
     if local_model_path:
         _apply_qwen3_local_model_override(graph, local_model_path)
+    agent_param_notes = _apply_autonomous_agent_directives(graph, agent_directives) if is_autonomous_case else []
     edge_counts = Counter(edge.kind for edge in graph.edges)
     branches = [f"{kind}: {count}" for kind, count in sorted(edge_counts.items())]
     summary = [
@@ -499,8 +683,14 @@ def build_planner_result(prompt: str, forced_case_id: str | None = None) -> Plan
     recommendations = _recommendations(case_id)
     if local_model_path:
         summary.append(f"Local model directive: use {local_model_path}.")
-        constraints.append("Use existing local Qwen3-4B model path and skip model download.")
+        constraints.append(f"Use existing local {autonomous_model_id} model path and skip model download.")
         recommendations.append("Verify the local model directory contains all required shards before launching vLLM.")
+    if agent_param_notes:
+        summary.append(f"Planner agent applied params: {', '.join(agent_param_notes[:6])}.")
+        constraints.append("Use planner-agent extracted autonomous-local parameters instead of keyword-derived prompt parsing.")
+        if any(note.startswith("envName=") for note in agent_param_notes):
+            env_name = next(note.split("=", 1)[1] for note in agent_param_notes if note.startswith("envName="))
+            recommendations.append(f"After Run, verify with `conda env list` that {env_name} exists.")
     return PlannerResult(
         id=case_id,
         title=case["title"],
